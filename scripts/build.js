@@ -903,14 +903,20 @@ async function startWatch() {
   const browserSync = (await import('browser-sync')).default.create();
   const net = await import('net');
 
-  // Kiểm tra port có đang sử dụng không
-  function isPortInUse(port) {
+  // Kiểm tra port có đang sử dụng không (cả wildcard/IPv6 lẫn 127.0.0.1)
+  function canBindPort(listenOpts) {
     return new Promise((resolve) => {
       const server = net.createServer();
-      server.once('error', () => resolve(true));
-      server.once('listening', () => { server.close(); resolve(false); });
-      server.listen(port, '127.0.0.1');
+      server.once('error', () => resolve(false));
+      server.once('listening', () => { server.close(() => resolve(true)); });
+      server.listen(listenOpts);
     });
+  }
+
+  async function isPortInUse(port) {
+    if (!(await canBindPort({ port, exclusive: true }))) return true;
+    if (!(await canBindPort({ port, host: '127.0.0.1', exclusive: true }))) return true;
+    return false;
   }
 
   // Tìm port trống bắt đầu từ DEFAULT_PORT
@@ -939,11 +945,31 @@ async function startWatch() {
   }
   console.log('╚══════════════════════════════════════════════╝\n');
 
+  function shouldOpenBrowser() {
+    if (process.argv.includes('--no-open') || process.env.OPEN_BROWSER === 'false') {
+      return false;
+    }
+    // Under `node --watch` / `--watch-path` (e.g. `npm run dev:tools`),
+    // only auto-open the browser once per parent watch supervisor process.
+    if (process.env.WATCH_REPORT_DEPENDENCIES) {
+      const markerPath = resolve(ROOT, 'node_modules', '.cache', '.bs-watch-ppid');
+      const currentPpid = String(process.ppid);
+      try {
+        if (existsSync(markerPath) && readFileSync(markerPath, 'utf8').trim() === currentPpid) {
+          return false;
+        }
+        ensureDir(dirname(markerPath));
+        writeFileSync(markerPath, currentPpid, 'utf8');
+      } catch { /* ignore */ }
+    }
+    return true;
+  }
+
   browserSync.init({
     proxy: PROXY_TARGET,
     startPath: '/',
     port,
-    open: true,
+    open: shouldOpenBrowser(),
     notify: false,
     ui: false,
     middleware: [

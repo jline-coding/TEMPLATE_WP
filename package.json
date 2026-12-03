@@ -5,8 +5,9 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "node --watch-path=scripts/tools --watch-path=scripts/builders --watch-path=scripts/sync-snippets.js scripts/build.js --watch",
-    "dev": "node --watch-path=scripts/tools --watch-path=scripts/builders --watch-path=scripts/sync-snippets.js scripts/build.js --watch",
+    "start": "node scripts/build.js --watch",
+    "dev": "node scripts/build.js --watch",
+    "dev:tools": "node --watch-path=scripts/tools --watch-path=scripts/builders --watch-path=scripts/sync-snippets.js scripts/build.js --watch",
     "build": "node scripts/build.js",
     "wp:download": "node scripts/download-wp.js",
     "link": "node scripts/link.js",
