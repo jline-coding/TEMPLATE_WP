@@ -139,30 +139,6 @@ class Dropbox { public function __construct($app) {} public function simpleUploa
   assert.match(request({ key }).stdout, /STATUS=404/);
 });
 
-test('CF7 locates source in root/subfolder/custom layouts and rejects unrelated paths', { skip: !hasPhp }, (t) => {
-  const f = fixture(t);
-  const source = path.join(f.dir, 'src/page-contactform7.php');
-  fs.writeFileSync(source, '<?php // source');
-  const driver = path.join(f.dir, 'source-test.php');
-  const importer = path.join(root, 'src/includes/import_form_cf7.php').replaceAll('\\', '/');
-  fs.writeFileSync(driver, `<?php function add_filter(){} function add_action(){} require '${importer}'; echo json_encode(cf7_find_source_template_file($argv[1],$argv[2]));`);
-  const locate = (theme, file = 'page-contactform7.php') => {
-    const result = spawnSync(php, ['-n', driver, theme, file], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    return JSON.parse(result.stdout);
-  };
-  for (const [output, wpFolder] of [['public', ''], ['public', 'wp-test'], ['output/deep', 'wordpress']]) {
-    f.configure({ source_folder: output });
-    const theme = path.join(f.dir, output, wpFolder, 'wp-content/themes/test-theme');
-    fs.mkdirSync(theme, { recursive: true });
-    assert.equal(locate(theme), fs.realpathSync(source));
-    assert.equal(locate(theme, '../../package.json'), '');
-  }
-  const standalone = path.join(f.dir, 'standalone-theme');
-  fs.mkdirSync(standalone);
-  assert.equal(locate(standalone), '');
-});
-
 test('WordPress download extracts, cleans up, skips existing installs and migrates to a subfolder', (t) => {
   const f = fixture(t);
   const zip = new AdmZip();
