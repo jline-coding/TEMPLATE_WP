@@ -47,7 +47,8 @@ test('production builds valid SCSS, fails invalid SCSS, and clean preserves Word
   fs.writeFileSync(path.join(f.dir, 'public/wp-core-sentinel.php'), '<?php // keep');
   let result = f.run('build.js');
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(fs.readFileSync(path.join(f.theme, 'assets/css/probe.css'), 'utf8'), /\.probe/);
+  const css = fs.readFileSync(path.join(f.theme, 'assets/css/probe.css'), 'utf8');
+  assert.match(css, /\.probe \{\r?\n  color: red;\r?\n\}/);
   fs.writeFileSync(scss, '.broken { color: ; broken @@@ }');
   result = f.run('build.js');
   assert.equal(result.status, 1, result.stdout + result.stderr);

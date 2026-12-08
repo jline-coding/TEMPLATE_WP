@@ -26,7 +26,6 @@ import {
 import { compileString } from 'sass-embedded';
 import postcss from 'postcss';
 import autoprefixer from 'autoprefixer';
-import cssnano from 'cssnano';
 import sortMediaQueries from 'postcss-sort-media-queries';
 import sharp from 'sharp';
 import dotenv from 'dotenv';
@@ -516,11 +515,6 @@ function buildCopyDevPlugins() {
 const postcssPlugins = [
   sortMediaQueries({ sort: 'mobile-first' }),
   autoprefixer({ cascade: false }),
-  cssnano({
-    preset: ['default', {
-      discardComments: { removeAll: true }
-    }]
-  })
 ];
 
 // Cache for parsed SCSS imports — cleared on each full build
