@@ -1,12 +1,12 @@
 # ═══════════════════════════════════════════════════════════════
-#  Release Workflow — Tạo GitHub Release với Theme ZIP
+#  Release Workflow — Create a GitHub Release with the theme ZIP
 #
 #  Trigger:
 #    git tag v1.0.0 && git push origin v1.0.0
 #
 #  Output:
 #    → GitHub Release "theme_name v1.0.0"
-#    → Attach theme_name.zip (chỉ chứa theme, không có WP core)
+#    → Attach theme_name.zip (theme only, no WP core)
 # ═══════════════════════════════════════════════════════════════
 
 name: Release
@@ -21,21 +21,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: 📥 Kéo Source Code
+      - name: 📥 Checkout source code
         uses: actions/checkout@v5
         with:
           lfs: true
 
-      - name: ⚙️ Cài đặt Node.js
+      - name: ⚙️ Set up Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '24.22.1'
           cache: 'npm'
 
-      - name: 📦 Cài đặt dependencies
+      - name: 📦 Install dependencies
         run: npm ci
 
-      - name: 🧪 Kiểm tra template
+      - name: 🧪 Test template
         run: |
           php --version
           npm test
@@ -46,12 +46,12 @@ jobs:
           path: public
           key: wp-public-v2-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
 
-      - name: 🔨 Build dự án
+      - name: 🔨 Build project
         run: |
           BUILD_CMD=$(jq -r '.build_command // "npm run build"' deploy-config.json)
           eval "$BUILD_CMD"
 
-      - name: 📦 Thiết lập Biến
+      - name: 📦 Set variables
         run: |
           SOURCE_FOLDER=$(jq -r '.source_folder // "public"' deploy-config.json)
           FOLDER_WP=$(jq -r '(.folder_wp // empty) | if . == null or . == false or . == "" or . == "false" then "" else . end' deploy-config.json | sed -e 's/^[ \t\/]*//' -e 's/[ \t\/]*$//')
@@ -61,15 +61,15 @@ jobs:
             THEME_DIR="${SOURCE_FOLDER}/wp-content/themes"
           fi
           
-          # Lấy THEME_NAME từ deploy-config.json
+          # Read THEME_NAME from deploy-config.json
           THEME_NAME=$(jq -r '.theme_name // ""' deploy-config.json)
           if [[ -z "$THEME_NAME" ]]; then
-            # Fallback nếu không có trong config
+            # Fallback when missing from config
             THEME_NAME=$(ls "$THEME_DIR" | grep -v '^twenty' | grep -v '^\.' | head -1)
           fi
 
           if [[ -z "$THEME_NAME" ]]; then
-            echo "❌ Không tìm thấy theme trong $THEME_DIR"
+            echo "❌ Theme not found in $THEME_DIR"
             exit 1
           fi
 
@@ -78,21 +78,21 @@ jobs:
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
 
-      - name: 🔍 Lấy bản Release trước đó (Nếu có)
+      - name: 🔍 Get previous release (if any)
         id: prev_release
         run: |
           PREV_TAG=$(gh release view --json tagName -q ".tagName" 2>/dev/null || echo "")
           if [ -n "$PREV_TAG" ]; then
-            echo "📌 Đã tìm thấy bản Release trước đó: $PREV_TAG"
+            echo "📌 Found previous release: $PREV_TAG"
             
-            # Tìm tên file ZIP gốc (loại trừ file có chữ diff_data)
+            # Find the full ZIP name (exclude files containing diff_data)
             FULL_ZIP=$(gh release view "$PREV_TAG" --json assets -q '.assets[].name | select(test("diff_data") | not) | select(endswith(".zip"))' | head -n 1)
             
             if [ -n "$FULL_ZIP" ]; then
-              echo "⬇️ Tải file: $FULL_ZIP"
+              echo "⬇️ Downloading: $FULL_ZIP"
               gh release download "$PREV_TAG" -p "$FULL_ZIP" --dir prev_release
               
-              # Giải nén thông minh để đảm bảo lấy đúng nội dung ruột theme
+              # Extract so that the theme contents land in the right place
               mkdir -p theme_old_extract theme_old
               unzip -q "prev_release/$FULL_ZIP" -d theme_old_extract
               
@@ -106,33 +106,33 @@ jobs:
               echo "HAS_PREV_RELEASE=true" >> $GITHUB_ENV
             fi
           else
-            echo "ℹ️ Đây là Release đầu tiên, không có bản cũ để so sánh."
+            echo "ℹ️ First release, no previous version to compare."
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: ✂️ Trích xuất các file thay đổi (Diff)
+      - name: ✂️ Extract changed files (Diff)
         if: env.HAS_PREV_RELEASE == 'true'
         run: |
           mkdir -p theme_diff
-          # So sánh nội dung bên trong thư mục theme (-c), cờ -m giúp loại bỏ về thư mục rỗng
+          # Compare theme contents by checksum (-c); -m prunes empty directories
           rsync -rcvm --compare-dest="$(pwd)/theme_old/" "$(pwd)/$THEME_DIR/$THEME_NAME/" "$(pwd)/theme_diff/"
           
-          # Dọn dẹp các file rác/không cần thiết khỏi thư mục diff
+          # Remove junk/unneeded files from the diff directory
           find theme_diff -type f -name '.DS_Store' -delete 2>/dev/null || true
           find theme_diff -type f -name '*.map' -delete 2>/dev/null || true
           rm -rf theme_diff/.deploy
           
-          # Xóa toàn bộ các thư mục rỗng (nếu có)
+          # Delete all empty directories (if any)
           find theme_diff -type d -empty -delete 2>/dev/null || true
           
-          # Kiểm tra xem có file nào thực sự thay đổi không
+          # Check whether any file actually changed
           CHANGE_COUNT=$(find theme_diff -type f | wc -l)
           if [ "$CHANGE_COUNT" -gt "0" ]; then
             DIFF_ZIP_NAME="${THEME_NAME}_diff_data_${TAG_NAME}.zip"
             echo "DIFF_ZIP_NAME=$DIFF_ZIP_NAME" >> $GITHUB_ENV
             
-            # Nén thư mục diff - Bọc thư mục $THEME_NAME vào trong file ZIP để chuẩn WP Admin
+            # Zip the diff directory, wrapped in $THEME_NAME for WP Admin compatibility
             mkdir -p "diff_wrap/$THEME_NAME"
             cp -a theme_diff/* "diff_wrap/$THEME_NAME/"
             
@@ -141,17 +141,17 @@ jobs:
             cd "$GITHUB_WORKSPACE"
             
             DIFF_ZIP_SIZE=$(du -h "$DIFF_ZIP_NAME" | cut -f1)
-            echo "📦 Đã tạo file Diff: $DIFF_ZIP_NAME ($CHANGE_COUNT file thay đổi, kích thước: $DIFF_ZIP_SIZE)"
+            echo "📦 Created diff file: $DIFF_ZIP_NAME ($CHANGE_COUNT changed files, size: $DIFF_ZIP_SIZE)"
           else
-            echo "ℹ️ Không có sự thay đổi nào về file tĩnh hợp lệ so với bản trước."
+            echo "ℹ️ No valid static file changes since the previous release."
           fi
 
-      - name: 🔐 Nén thành file ZIP (Bản Full)
+      - name: 🔐 Create ZIP (full version)
         run: |
           ZIP_NAME="${THEME_NAME}_${TAG_NAME}.zip"
           echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
           
-          # Nén thư mục theme thành ZIP sạch, bọc folder $THEME_NAME ở gốc
+          # Zip the theme directory cleanly, with $THEME_NAME as the root folder
           cd "$THEME_DIR"
           zip -r "$GITHUB_WORKSPACE/$ZIP_NAME" "$THEME_NAME" -x '*/.deploy/*' '*/.DS_Store' '*/*.map' '*/node_modules/*' '*/.git/*'
           cd "$GITHUB_WORKSPACE"
@@ -159,24 +159,24 @@ jobs:
           ZIP_SIZE=$(du -h "$ZIP_NAME" | cut -f1)
           echo "📦 File: $ZIP_NAME ($ZIP_SIZE)"
 
-      - name: 🚀 Tạo GitHub Release
+      - name: 🚀 Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG_NAME }}
           name: "🚀 Release ${{ env.TAG_NAME }}"
           body: |
             ## 📦 Release `${{ env.TAG_NAME }}`
-            **Giao diện / テーマ**: `${{ env.THEME_NAME }}`
-            **Ngày tạo / 作成日時**: ${{ github.event.head_commit.timestamp || 'N/A' }}
-            **Người tạo / 作成者**: @${{ github.actor }}
+            **Theme / テーマ**: `${{ env.THEME_NAME }}`
+            **Created / 作成日時**: ${{ github.event.head_commit.timestamp || 'N/A' }}
+            **Author / 作成者**: @${{ github.actor }}
 
             ---
-            ### 🇻🇳 📥 Hướng dẫn
-            1. Tải file **`.zip`** bên dưới mục **Assets**
-               - Bản **`${{ env.THEME_NAME }}_${{ env.TAG_NAME }}.zip`**: Chứa toàn bộ source code của Theme (bản đầy đủ). *Có thể cài đặt trực tiếp qua mục Upload Theme trong WordPress Admin.*
-               - Bản **`${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip`** *(nếu có)*: Chỉ chứa các file đã được chỉnh sửa/thêm mới so với bản phát hành trước đó. Dùng để upload đè qua FTP.
-            2. Giải nén và bàn giao cho khách hàng (nếu cần).
-            > ⚠️ **Lưu ý:** File ZIP chỉ chứa mã nguồn Theme đã build sạch, không chứa Core WordPress hay Plugins.
+            ### 🇬🇧 📥 Download and usage
+            1. Download the **`.zip`** file under **Assets**
+               - **`${{ env.THEME_NAME }}_${{ env.TAG_NAME }}.zip`**: The complete theme source code (full version). *Can be installed directly via Upload Theme in WordPress Admin.*
+               - **`${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip`** *(if present)*: Only the files changed or added since the previous release. Use it to overwrite via FTP.
+            2. Extract and hand over to the client (if needed).
+            > ⚠️ **Note:** The ZIP contains only the clean built theme code, without WordPress core or plugins.
 
             ---
             ### 🇯🇵 📥 ダウンロードと使用方法

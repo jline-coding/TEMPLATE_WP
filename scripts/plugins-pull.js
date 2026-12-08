@@ -1,13 +1,13 @@
 /**
  * plugins-pull.js — Sync plugins FROM WordPress runtime BACK to source
  *
- * Quét public/wp-content/plugins/ và so sánh với plugins/ (git source).
- * Hiển thị danh sách plugin mới/thay đổi, cho phép chọn pull về.
+ * Scans public/wp-content/plugins/ and compares it with plugins/ (git source).
+ * Lists new/changed plugins and lets you choose which to pull.
  *
  * Usage:
- *   npm run plugins:pull          → Interactive mode (hỏi chọn plugin)
- *   npm run plugins:pull -- --all → Pull tất cả plugin mới/thay đổi
- *   npm run plugins:pull -- --dry → Chỉ quét, không copy
+ *   npm run plugins:pull          → Interactive mode (asks which plugins)
+ *   npm run plugins:pull -- --all → Pull all new/changed plugins
+ *   npm run plugins:pull -- --dry → Scan only, no copy
  */
 
 import { resolve, dirname, relative, join } from 'path';
@@ -105,14 +105,14 @@ function getPluginEntries(dir) {
 }
 
 /**
- * So sánh chi tiết giữa plugin trong WP và plugin trong source.
- * Trả về danh sách file thêm/sửa/xóa.
+ * Compare a WP plugin with its source copy in detail.
+ * Returns the lists of added/modified/deleted files.
  */
 function comparePlugin(wpPath, srcPath) {
   const isWpDir = existsSync(wpPath) && statSync(wpPath).isDirectory();
   const isSrcDir = existsSync(srcPath) && statSync(srcPath).isDirectory();
 
-  // File lẻ (vd: hello.php)
+  // Single file (e.g. hello.php)
   if (!isWpDir && !isSrcDir) {
     const h1 = fileHash(wpPath);
     const h2 = fileHash(srcPath);
@@ -205,14 +205,14 @@ async function main() {
   console.log('');
   console.log(`  WP runtime : ${norm(relative(ROOT, PLUGINS_WP))}/`);
   console.log(`  Source     : ${norm(relative(ROOT, PLUGINS_SRC))}/`);
-  if (FLAG_DRY) console.log('  Mode       : 🔍 Dry run (chỉ quét, không copy)');
+  if (FLAG_DRY) console.log('  Mode       : 🔍 Dry run (scan only, no copy)');
   if (FLAG_ALL) console.log('  Mode       : ⚡ Auto pull all');
   console.log('');
 
   // ── Validate ──
   if (!existsSync(PLUGINS_WP)) {
-    console.log(`❌ Thư mục WP plugins không tồn tại: ${PLUGINS_WP}`);
-    console.log('   Hãy chạy "npm run wp:download && npm run build" trước.\n');
+    console.log(`❌ WP plugins directory does not exist: ${PLUGINS_WP}`);
+    console.log('   Run "npm run wp:download && npm run build" first.\n');
     process.exit(1);
   }
 
@@ -222,7 +222,7 @@ async function main() {
   const srcNames = new Set(srcEntries.map(e => e.name));
   const wpNames = new Set(wpEntries.map(e => e.name));
 
-  // Dev plugins (loại trừ khỏi pull)
+  // Dev plugins (excluded from pull)
   const devPluginNames = new Set(
     existsSync(DEV_PLUGINS_SRC)
       ? getPluginEntries(DEV_PLUGINS_SRC).map(e => e.name)
@@ -234,17 +234,17 @@ async function main() {
   const unchangedPlugins = [];
   const skippedDevPlugins = [];
 
-  console.log('🔍 Đang quét và so sánh plugins...\n');
+  console.log('🔍 Scanning and comparing plugins...\n');
 
   for (const wpEntry of wpEntries) {
-    // Bỏ qua plugin thuộc dev_plugins/
+    // Skip plugins that belong to dev_plugins/
     if (devPluginNames.has(wpEntry.name)) {
       skippedDevPlugins.push(wpEntry.name);
       continue;
     }
 
     if (srcNames.has(wpEntry.name)) {
-      // Plugin tồn tại ở cả 2 nơi → so sánh chi tiết
+      // Plugin exists in both places → compare in detail
       const srcPath = join(PLUGINS_SRC, wpEntry.name);
       const diff = comparePlugin(wpEntry.path, srcPath);
 
@@ -254,19 +254,19 @@ async function main() {
         unchangedPlugins.push(wpEntry.name);
       }
     } else {
-      // Plugin mới (có trong WP nhưng chưa có trong source)
+      // New plugin (in WP but not yet in source)
       const fileCount = wpEntry.isDir ? walkSync(wpEntry.path).length : 1;
       const size = wpEntry.isDir ? getDirSize(wpEntry.path) : statSync(wpEntry.path).size;
       newPlugins.push({ name: wpEntry.name, isDir: wpEntry.isDir, fileCount, size });
     }
   }
 
-  // Plugin chỉ có trong source nhưng không có trong WP
+  // Plugin only in source, not in WP
   const deletedPlugins = srcEntries.filter(e => !wpNames.has(e.name)).map(e => e.name);
 
   // ── Display Results ──
   if (newPlugins.length > 0) {
-    console.log('  ✚ Mới (có trong WP, chưa có trong plugins/):');
+    console.log('  ✚ New (in WP, not yet in plugins/):');
     newPlugins.forEach((p, i) => {
       const label = p.isDir ? `${p.fileCount} files, ${formatSize(p.size)}` : formatSize(p.size);
       console.log(`    ${i + 1}. ${p.name}${p.isDir ? '/' : ''}  (${label})`);
@@ -275,32 +275,32 @@ async function main() {
   }
 
   if (changedPlugins.length > 0) {
-    console.log('  ↻ Thay đổi (WP khác với plugins/ source):');
+    console.log('  ↻ Changed (WP differs from plugins/ source):');
     changedPlugins.forEach((p, i) => {
       const d = p.diff;
       const parts = [];
-      if (d.added.length) parts.push(`+${d.added.length} mới`);
-      if (d.modified.length) parts.push(`~${d.modified.length} sửa`);
-      if (d.deleted.length) parts.push(`-${d.deleted.length} xóa`);
+      if (d.added.length) parts.push(`+${d.added.length} new`);
+      if (d.modified.length) parts.push(`~${d.modified.length} modified`);
+      if (d.deleted.length) parts.push(`-${d.deleted.length} deleted`);
       console.log(`    ${newPlugins.length + i + 1}. ${p.name}${p.isDir ? '/' : ''}  (${parts.join(', ')})`);
     });
     console.log('');
   }
 
   if (unchangedPlugins.length > 0) {
-    console.log(`  ✓ Đồng bộ (${unchangedPlugins.length} plugin không thay đổi):`);
+    console.log(`  ✓ In sync (${unchangedPlugins.length} unchanged plugins):`);
     console.log(`    ${unchangedPlugins.join(', ')}`);
     console.log('');
   }
 
   if (skippedDevPlugins.length > 0) {
-    console.log(`  🔧 Dev plugins (quản lý trong dev_plugins/, bỏ qua):`);
+    console.log(`  🔧 Dev plugins (managed in dev_plugins/, skipped):`);
     console.log(`    ${skippedDevPlugins.join(', ')}`);
     console.log('');
   }
 
   if (deletedPlugins.length > 0) {
-    console.log('  ⚠ Chỉ có trong plugins/ (không có trong WP):');
+    console.log('  ⚠ Only in plugins/ (not in WP):');
     console.log(`    ${deletedPlugins.join(', ')}`);
     console.log('');
   }
@@ -308,12 +308,12 @@ async function main() {
   // ── Nothing to pull ──
   const pullable = [...newPlugins, ...changedPlugins];
   if (pullable.length === 0) {
-    console.log('✅ Tất cả plugins đã đồng bộ. Không có gì để pull.\n');
+    console.log('✅ All plugins are in sync. Nothing to pull.\n');
     process.exit(0);
   }
 
   if (FLAG_DRY) {
-    console.log(`🔍 Dry run hoàn tất. Có ${pullable.length} plugin có thể pull.\n`);
+    console.log(`🔍 Dry run complete. ${pullable.length} plugins can be pulled.\n`);
     process.exit(0);
   }
 
@@ -325,22 +325,22 @@ async function main() {
     console.log(`⚡ Auto pull ${selected.length} plugin...\n`);
   } else {
     console.log('─────────────────────────────────────────────');
-    console.log(`📋 Có ${pullable.length} plugin có thể pull về plugins/:\n`);
+    console.log(`📋 ${pullable.length} plugins can be pulled into plugins/:\n`);
     pullable.forEach((p, i) => {
       const isNew = i < newPlugins.length;
-      const label = isNew ? '✚ Mới' : '↻ Sửa';
+      const label = isNew ? '✚ New' : '↻ Modified';
       console.log(`  ${i + 1}. [${label}] ${p.name}`);
     });
     console.log('');
 
     const rl = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await ask(rl, '  Nhập số để chọn (vd: 1,3 | all | skip): ');
+    const answer = await ask(rl, '  Enter numbers to select (e.g. 1,3 | all | skip): ');
     rl.close();
 
     const trimmed = (answer || '').trim().toLowerCase();
 
     if (!trimmed || trimmed === 'skip' || trimmed === 's') {
-      console.log('\n⏭ Bỏ qua. Không pull plugin nào.\n');
+      console.log('\n⏭ Skipped. No plugins pulled.\n');
       process.exit(0);
     }
 
@@ -353,11 +353,11 @@ async function main() {
         .filter(i => i >= 0 && i < pullable.length);
 
       if (indices.length === 0) {
-        console.log('\n⚠ Không có plugin hợp lệ được chọn.\n');
+        console.log('\n⚠ No valid plugin selected.\n');
         process.exit(0);
       }
 
-      // Loại trùng
+      // Remove duplicates
       selected = [...new Set(indices)].map(i => pullable[i]);
     }
   }
@@ -373,7 +373,7 @@ async function main() {
     const srcPath = join(PLUGINS_SRC, plugin.name);
     const isNew = newPlugins.some(p => p.name === plugin.name);
 
-    // Xóa source cũ trước khi copy mới (đảm bảo sạch file thừa)
+    // Delete the old source before copying (removes stale files)
     if (existsSync(srcPath)) {
       rmSync(srcPath, { recursive: true, force: true });
     }
@@ -384,11 +384,11 @@ async function main() {
     console.log(`  ${isNew ? '✚' : '↻'} ${plugin.name} → plugins/${plugin.name}  (${count} file${count > 1 ? 's' : ''})`);
   }
 
-  console.log(`\n✅ Đã pull ${selected.length} plugin (${totalFiles} files) về plugins/`);
-  console.log('   → Hãy kiểm tra và commit vào git.\n');
+  console.log(`\n✅ Pulled ${selected.length} plugins (${totalFiles} files) into plugins/`);
+  console.log('   → Review and commit to git.\n');
 }
 
 main().catch(err => {
-  console.error('\n❌ Lỗi:', err.message);
+  console.error('\n❌ Error:', err.message);
   process.exit(1);
 });

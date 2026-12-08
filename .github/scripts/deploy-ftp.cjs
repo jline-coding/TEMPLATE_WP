@@ -4,6 +4,11 @@ const ftp = require('basic-ftp');
 const { execSync } = require('child_process');
 const crypt = require('apache-crypt');
 const crypto = require('crypto');
+const { isRuntimeData, normalizeLineEndings, permissionPlan } = require('./mailformpro.cjs');
+const { mergeHtaccess } = require('./htaccess-merge.cjs');
+
+// Runtime folders some plugins write into (captcha images, caches, logs) are kept on the server.
+const isPluginRuntimeData = (rel) => /(^|\/)(tmp|cache|logs|uploads|backups)(\/|$)/.test(rel);
 
 // ─────────────────────────────────────────────
 // Utilities
@@ -47,15 +52,15 @@ function walkDir(dir, baseDir = dir) {
 function validateConfig(config) {
     const errors = [];
     if (!config.server || typeof config.server !== 'string') {
-        errors.push('Thiếu trường "server" (string)');
+        errors.push('Missing field "server" (string)');
     }
     if (!config.project_dir || typeof config.project_dir !== 'string') {
-        errors.push('Thiếu trường "project_dir" (string)');
+        errors.push('Missing field "project_dir" (string)');
     }
     if (!config.source_folder || typeof config.source_folder !== 'string') {
-        errors.push('Thiếu trường "source_folder" (string)');
+        errors.push('Missing field "source_folder" (string)');
     }
-    // basic_auth là tuỳ chọn — không validate bắt buộc
+    // basic_auth is optional — not required
     return errors;
 }
 
@@ -82,7 +87,7 @@ async function uploadDirectory(client, localDir, remoteDir, ftpRoot) {
         console.log(`   ⬆️ ${relPath}`);
     }
 
-    console.log(`   📊 Tổng cộng: ${uploadCount} file đã upload.`);
+    console.log(`   📊 Total: ${uploadCount} files uploaded.`);
 }
 
 // ─────────────────────────────────────────────
@@ -112,7 +117,7 @@ async function removeEmptyDirsFTP(client, remoteDir, baseDir, ftpRoot) {
         await client.cd(ftpRoot);
         const currentList = await client.list(remoteDir);
         if (currentList.length === 0) {
-            console.log(`   🗑️ Xóa thư mục rỗng trên server: ${remoteDir}`);
+            console.log(`   🗑️ Deleting empty directory on server: ${remoteDir}`);
             await client.removeDir(remoteDir);
         }
     } catch (err) {
@@ -124,10 +129,10 @@ async function removeEmptyDirsFTP(client, remoteDir, baseDir, ftpRoot) {
 // FTP Purge Stale Files and Folders (recursive comparison with local)
 // ─────────────────────────────────────────────
 
-async function purgeStaleRemoteFilesFTP(client, localThemeDir, remoteThemeDir, ftpRoot) {
-    console.log('   🧹 Đang quét dọn các file/thư mục thừa trên server FTP...');
+async function purgeStaleRemoteFilesFTP(client, localThemeDir, remoteThemeDir, ftpRoot, isProtected = isRuntimeData) {
+    console.log('   🧹 Cleaning up stale files/directories on the FTP server...');
 
-    // 1. Thu thập tất cả file và thư mục ở local
+    // 1. Collect all local files and directories
     const localFiles = new Set();
     const localDirs = new Set();
 
@@ -147,7 +152,7 @@ async function purgeStaleRemoteFilesFTP(client, localThemeDir, remoteThemeDir, f
     }
     walkLocal(localThemeDir);
 
-    // 2. So sánh và xóa các file/thư mục không có ở local
+    // 2. Compare and delete files/directories missing locally
     async function scanAndPurge(remoteDir) {
         await client.cd(ftpRoot);
         let list;
@@ -159,31 +164,33 @@ async function purgeStaleRemoteFilesFTP(client, localThemeDir, remoteThemeDir, f
 
         for (const item of list) {
             const remoteItemPath = `${remoteDir}/${item.name}`;
-            // Tính toán relative path bằng slice để tránh lỗi cross-platform path.relative
+            // Compute the relative path with slice to avoid cross-platform path.relative issues
             const relPath = remoteItemPath.slice(remoteThemeDir.length + 1).replace(/\\/g, '/');
+            // Server-side runtime data (form logs, uploads, plugin caches) is never purged.
+            if (isProtected(relPath)) continue;
 
             if (item.isDirectory) {
-                // Đệ quy vào thư mục con trước
+                // Recurse into subdirectories first
                 await scanAndPurge(remoteItemPath);
 
-                // Sau khi con sạch, kiểm tra thư mục này có tồn tại ở local không
+                // Once children are clean, check whether this directory exists locally
                 if (!localDirs.has(relPath)) {
                     try {
                         await client.cd(ftpRoot);
                         const subList = await client.list(remoteItemPath);
                         if (subList.length === 0) {
-                            console.log(`   🗑️ Xóa thư mục thừa trên server: ${relPath}`);
+                            console.log(`   🗑️ Deleting stale directory on server: ${relPath}`);
                             await client.removeDir(remoteItemPath);
                         }
                     } catch {}
                 }
             } else if (item.isFile) {
-                // Nếu là file và không tồn tại ở local thì xóa
+                // Delete files that do not exist locally
                 if (!localFiles.has(relPath)) {
                     try {
                         await client.cd(ftpRoot);
                         await client.remove(remoteItemPath);
-                        console.log(`   🗑️ Xóa file thừa trên server: ${relPath}`);
+                        console.log(`   🗑️ Deleting stale file on server: ${relPath}`);
                     } catch {}
                 }
             }
@@ -200,19 +207,19 @@ async function purgeStaleRemoteFilesFTP(client, localThemeDir, remoteThemeDir, f
 async function connectWithRetry(client, serverInfo, maxRetries = 3) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            console.log(`🔗 Đang kết nối FTP (lần ${attempt}/${maxRetries})...`);
+            console.log(`🔗 Connecting to FTP (attempt ${attempt}/${maxRetries})...`);
             await client.access({
                 host: serverInfo.host,
                 user: serverInfo.user,
                 password: serverInfo.pass,
                 secure: serverInfo.secure !== undefined ? serverInfo.secure : false,
             });
-            console.log(`✅ Kết nối FTP thành công: ${serverInfo.host}`);
+            console.log(`✅ FTP connected: ${serverInfo.host}`);
             return;
         } catch (err) {
-            console.error(`⚠️ Lần ${attempt} thất bại: ${err.message}`);
+            console.error(`⚠️ Attempt ${attempt} failed: ${err.message}`);
             if (attempt === maxRetries) {
-                throw new Error(`Không thể kết nối FTP sau ${maxRetries} lần thử: ${err.message}`);
+                throw new Error(`Could not connect to FTP after ${maxRetries} attempts: ${err.message}`);
             }
             await new Promise((resolve) => setTimeout(resolve, 3000));
         }
@@ -224,14 +231,14 @@ async function connectWithRetry(client, serverInfo, maxRetries = 3) {
 // ─────────────────────────────────────────────
 
 /**
- * Tự động phân tích Web Path và Site URL từ thông tin server.
- * Hỗ trợ mọi loại máy chủ: cPanel, Plesk, XServer, DirectAdmin, Apache, Nginx, IIS, chrooted FTP, v.v.
+ * Resolve the web path and site URL from the server info.
+ * Supports all server types: cPanel, Plesk, XServer, DirectAdmin, Apache, Nginx, IIS, chrooted FTP, etc.
  */
 function resolveServerPaths(serverInfo) {
     const rawFtpDir = (serverInfo.ftp_dir || '').replace(/\\/g, '/');
     const rawRootPath = (serverInfo.root_path || '').replace(/\\/g, '/');
 
-    // 1. Secret có chỉ định rõ url hoặc site_url (ưu tiên cao nhất)
+    // 1. Secret sets url or site_url explicitly (highest priority)
     const explicitUrl = serverInfo.url || serverInfo.site_url;
     if (explicitUrl && explicitUrl.trim() !== '') {
         const cleanUrl = explicitUrl.trim().replace(/\/+$/, '');
@@ -247,7 +254,7 @@ function resolveServerPaths(serverInfo) {
         };
     }
 
-    // 2. Secret có chỉ định rõ web_path (ví dụ: "/client" hoặc "")
+    // 2. Secret sets web_path explicitly (e.g. "/client" or "")
     if (serverInfo.web_path !== undefined) {
         const cleanPath = String(serverInfo.web_path).trim().replace(/^\/+|\/+$/g, '');
         const webPath = cleanPath ? '/' + cleanPath : '';
@@ -260,7 +267,7 @@ function resolveServerPaths(serverInfo) {
         };
     }
 
-    // 3. Quét danh sách các docroot chuẩn của hầu hết các hệ điều hành & hosting:
+    // 3. Scan the standard docroots used by most systems & hosts:
     // - public_html (cPanel, XServer, DirectAdmin)
     // - httpdocs (Plesk)
     // - htdocs (XAMPP, Apache, StarServer, Hetzner)
@@ -280,7 +287,7 @@ function resolveServerPaths(serverInfo) {
     let webPath = '';
     let foundMarker = false;
 
-    // Tìm trong ftp_dir trước
+    // Look in ftp_dir first
     for (const marker of WEB_ROOT_MARKERS) {
         const regex = new RegExp(`/(?:${marker})(?:/|$)(.*)`, 'i');
         const match = rawFtpDir.match(regex);
@@ -291,7 +298,7 @@ function resolveServerPaths(serverInfo) {
         }
     }
 
-    // Nếu ftp_dir không có marker, dò trong root_path
+    // If ftp_dir has no marker, search root_path
     if (!foundMarker && rawRootPath) {
         for (const marker of WEB_ROOT_MARKERS) {
             const regex = new RegExp(`/(?:${marker})(?:/|$)(.*)`, 'i');
@@ -304,9 +311,9 @@ function resolveServerPaths(serverInfo) {
         }
     }
 
-    // 4. Nếu không tìm thấy bất kỳ marker nào:
-    // Nghĩa là tài khoản FTP đã được CHROOT trực tiếp vào web root (phổ biến ở Plesk / cPanel secondary user)
-    // Khi đó chính ftp_dir là subpath web tương đối (ví dụ ftp_dir = "/client" hoặc "/")
+    // 4. If no marker is found:
+    // The FTP account is CHROOTed directly into the web root (common for Plesk / cPanel secondary users)
+    // Then ftp_dir itself is the relative web subpath (e.g. ftp_dir = "/client" or "/")
     if (!foundMarker) {
         const cleanFtp = rawFtpDir.replace(/^\/+|\/+$/g, '');
         webPath = cleanFtp ? '/' + cleanFtp : '';
@@ -326,8 +333,8 @@ function resolveServerPaths(serverInfo) {
 // ─────────────────────────────────────────────
 
 /**
- * Map file thay đổi trong src/ sang đường dẫn tương ứng trong public/.
- * Trả về danh sách file cần upload từ thư mục build output.
+ * Map changed files in src/ to their paths in public/.
+ * Returns the list of files to upload from the build output.
  */
 function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
     const themeOutputDir = path.join(sourceFolder, 'wp-content', 'themes', themeName);
@@ -339,12 +346,12 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
         let srcPath = '';
 
         if (status === 'R') {
-            // Renamed: xoá file cũ, upload file mới
+            // Renamed: delete the old file, upload the new one
             const oldSrc = parts[1];
             const newSrc = parts[2];
 
             if (oldSrc.startsWith('src/')) {
-                const oldRel = oldSrc.substring(4); // Bỏ 'src/'
+                const oldRel = oldSrc.substring(4); // Strip 'src/'
                 result.delete.push(oldRel);
             }
             srcPath = newSrc;
@@ -354,30 +361,30 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
 
         if (!srcPath || !srcPath.startsWith('src/')) continue;
 
-        const srcRel = srcPath.substring(4); // Bỏ 'src/'
+        const srcRel = srcPath.substring(4); // Strip 'src/'
 
-        // Check if SCSS changed → cần upload tất cả CSS
+        // Check if SCSS changed → all CSS must be uploaded
         if (srcRel.startsWith('assets/scss/') || srcRel.endsWith('.scss')) {
             result.scssChanged = true;
         }
 
         if (status === 'D') {
-            // File bị xoá
+            // File deleted
             let delPath = srcRel;
-            // Image JPG/PNG → xoá file .webp tương ứng
+            // Image JPG/PNG → delete the matching .webp file
             if (/\.(jpg|jpeg|png)$/i.test(delPath) && delPath.startsWith('assets/images/')) {
                 delPath = delPath.replace(/\.(jpg|jpeg|png)$/i, '.webp');
             }
-            // SCSS → xoá CSS tương ứng (nếu là entry file)
+            // SCSS → delete the matching CSS (if it is an entry file)
             if (delPath.startsWith('assets/scss/') && !path.basename(delPath).startsWith('_')) {
                 delPath = delPath.replace('assets/scss/', 'assets/css/').replace(/\.scss$/, '.css');
             }
             result.delete.push(delPath);
         } else if (status === 'A' || status === 'M') {
-            // File thêm/sửa → tìm file tương ứng trong build output
+            // File added/modified → find the matching file in the build output
             let outRel = srcRel;
 
-            // SCSS → CSS (sẽ được handle riêng nếu scssChanged)
+            // SCSS → CSS (handled separately when scssChanged)
             if (srcRel.startsWith('assets/scss/')) continue;
 
             // Image JPG/PNG → WebP
@@ -392,7 +399,7 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
         }
     }
 
-    // Nếu SCSS thay đổi → upload tất cả CSS files (an toàn nhất)
+    // If SCSS changed → upload all CSS files (safest)
     if (result.scssChanged) {
         const cssDir = path.join(themeOutputDir, 'assets', 'css');
         if (fs.existsSync(cssDir)) {
@@ -411,8 +418,38 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
 // Main Deploy Logic
 // ─────────────────────────────────────────────
 
+/** Downloads an existing remote .htaccess (if any) and merges the managed sections into it. */
+async function mergeWithServer(client, ftpRoot, remotePath, authBody, wpRules) {
+    let existing = '';
+    try {
+        await client.cd(ftpRoot);
+        await client.downloadTo('/tmp/.htaccess_server', remotePath);
+        existing = fs.readFileSync('/tmp/.htaccess_server', 'utf8');
+    } catch { /* no .htaccess on the server yet */ }
+    await client.cd(ftpRoot);
+    return mergeHtaccess(existing, authBody, wpRules);
+}
+
+/**
+ * Applies the Mailform Pro permission plan with SITE CHMOD (the FTP user owns the files).
+ * Returns the paths that could not be changed.
+ */
+async function applyMailformproPermissions(client, ftpRoot, localDir, remoteDir, mode) {
+    const plan = permissionPlan(localDir, mode);
+    const failed = [];
+    for (const { rel, mode: octal } of plan) {
+        try {
+            await client.cd(ftpRoot);
+            await client.send(`SITE CHMOD ${octal} ${remoteDir}/${rel}`);
+        } catch (err) {
+            failed.push({ rel, octal, reason: err.message });
+        }
+    }
+    return { total: plan.length, failed };
+}
+
 async function runDeploy() {
-    // ─── Xác định môi trường ───
+    // ─── Determine environment ───
     const envName = process.env.DEPLOY_ENV || 'test';
 
     console.log('');
@@ -421,17 +458,17 @@ async function runDeploy() {
     console.log('╚══════════════════════════════════════════════╝');
     console.log('');
 
-    // ─── Đọc & validate config ───
+    // ─── Read & validate config ───
     if (!fs.existsSync('deploy-config.json')) {
-        console.error('❌ LỖI: Không tìm thấy file deploy-config.json!');
+        console.error('❌ ERROR: deploy-config.json not found!');
         process.exit(1);
     }
 
     const fullConfig = JSON.parse(fs.readFileSync('deploy-config.json', 'utf8'));
 
     if (!fullConfig[envName]) {
-        console.error(`❌ LỖI: Không tìm thấy cấu hình cho môi trường "${envName}" trong deploy-config.json!`);
-        console.error(`   Đảm bảo có khối "${envName}" với: server, project_dir, deploy_method`);
+        console.error(`❌ ERROR: No configuration for environment "${envName}" in deploy-config.json!`);
+        console.error(`   Make sure a "${envName}" block exists with: server, project_dir, deploy_method`);
         process.exit(1);
     }
 
@@ -449,49 +486,55 @@ async function runDeploy() {
         deploy_method: envConfig.deploy_method || 'ftp',
         basic_auth: envConfig.basic_auth || null,
         allow_purge: envConfig.allow_purge !== undefined ? envConfig.allow_purge : fullConfig.allow_purge,
+        mailformpro_permissions: envConfig.mailformpro_permissions || fullConfig.mailformpro_permissions || 'standard',
     };
 
     const configErrors = validateConfig(config);
     if (configErrors.length > 0) {
-        console.error(`❌ LỖI CẤU HÌNH [${envName}]:`);
+        console.error(`❌ CONFIG ERROR [${envName}]:`);
         configErrors.forEach((e) => console.error(`   • ${e}`));
         process.exit(1);
     }
 
-    // 🛡️ LỚP 1: CHỐNG PATH TRAVERSAL
+    // 🛡️ LAYER 1: PATH TRAVERSAL PROTECTION
     const isValidDir = /^[a-zA-Z0-9_-]+$/.test(config.project_dir);
     if (!isValidDir) {
-        console.error(`❌ LỖI NGHIÊM TRỌNG: Tên dự án "${config.project_dir}" KHÔNG HỢP LỆ!`);
-        console.error(`   Chỉ cho phép: Chữ cái, số, gạch ngang (-), gạch dưới (_).`);
+        console.error(`❌ FATAL: Project name "${config.project_dir}" IS INVALID!`);
+        console.error(`   Allowed: letters, numbers, hyphens (-), underscores (_).`);
         process.exit(1);
     }
 
     if (config.folder_wp && !/^[a-zA-Z0-9_-]+$/.test(config.folder_wp)) {
-        console.error(`❌ LỖI NGHIÊM TRỌNG: Tên folder_wp "${config.folder_wp}" KHÔNG HỢP LỆ!`);
-        console.error(`   Chỉ cho phép: Chữ cái, số, gạch ngang (-), gạch dưới (_).`);
+        console.error(`❌ FATAL: folder_wp name "${config.folder_wp}" IS INVALID!`);
+        console.error(`   Allowed: letters, numbers, hyphens (-), underscores (_).`);
         process.exit(1);
     }
 
-    // ─── Kiểm tra source folder ───
+    // ─── Check source folder ───
     if (config.source_folder.includes('..')) {
-        console.error(`❌ LỖI NGHIÊM TRỌNG: Thư mục source "${config.source_folder}" KHÔNG HỢP LỆ (chứa ..)!`);
+        console.error(`❌ FATAL: Source folder "${config.source_folder}" IS INVALID (contains ..)!`);
         process.exit(1);
+    }
+    if (fs.existsSync(config.source_folder)) {
+        // CGI scripts with CRLF line endings fail on the server (500).
+        const converted = normalizeLineEndings(config.source_folder);
+        if (converted.length) console.log(`🔧 Converted ${converted.length} CGI/Perl file(s) to LF line endings.`);
     }
     if (!fs.existsSync(config.source_folder)) {
-        console.error(`❌ LỖI: Thư mục source "${config.source_folder}" không tồn tại!`);
+        console.error(`❌ ERROR: Source folder "${config.source_folder}" does not exist!`);
         process.exit(1);
     }
 
-    // ─── Tên Theme === Tên Project theo cấu hình ───
+    // ─── Theme name === project name from config ───
     const themeName = (fullConfig.theme_name && fullConfig.theme_name.trim() !== "") 
         ? fullConfig.theme_name.trim() 
         : "original-theme";
-    console.log(`🎨 Lấy tên Theme theo cấu hình: ${themeName} (triển khai vào: ${config.project_dir})`);
+    console.log(`🎨 Theme name from config: ${themeName} (deploying to: ${config.project_dir})`);
 
-    // ─── Kiểm tra Server Secret ───
+    // ─── Check server secret ───
     if (!process.env.SERVER_SECRET_JSON) {
-        console.error(`❌ LỖI: Không tìm thấy Secret cho server [${config.server}].`);
-        console.error(`   Hãy tạo GitHub Secret tên "${config.server.toUpperCase()}_CONFIG" chứa JSON cấu hình FTP.`);
+        console.error(`❌ ERROR: No secret found for server [${config.server}].`);
+        console.error(`   Create a GitHub Secret named "${config.server.toUpperCase()}_CONFIG" containing the FTP config JSON.`);
         process.exit(1);
     }
 
@@ -501,25 +544,25 @@ async function runDeploy() {
     const sourceWpDir = config.folder_wp ? path.join(config.source_folder, config.folder_wp) : config.source_folder;
     const themeRemoteDir = `${targetWpDir}/wp-content/themes/${themeName}`;
 
-    // Yêu cầu 2: Fallback logic MetaDir
+    // Requirement 2: MetaDir fallback logic
     let remoteMetaDir = `${targetDir}/.deploy`;
     if (serverInfo.ftp_git && serverInfo.ftp_git.trim() !== '') {
         remoteMetaDir = `${serverInfo.ftp_git}/.deploy/${config.project_dir}`;
     }
 
     console.log('');
-    console.log(`📋 Cấu hình [${envName.toUpperCase()}]:`);
+    console.log(`📋 Config [${envName.toUpperCase()}]:`);
     console.log(`   • Server: ${serverInfo.host}`);
-    console.log(`   • Thư mục FTP: ${targetDir}`);
+    console.log(`   • FTP directory: ${targetDir}`);
     if (config.folder_wp) {
-        console.log(`   • Thư mục WP: ${targetWpDir} (${config.project_dir}/${config.folder_wp})`);
+        console.log(`   • WP directory: ${targetWpDir} (${config.project_dir}/${config.folder_wp})`);
     }
-    console.log(`   • Thư mục Meta: ${remoteMetaDir}`);
+    console.log(`   • Meta directory: ${remoteMetaDir}`);
     console.log(`   • Theme remote: ${themeRemoteDir}`);
-    console.log(`   • Basic Auth: ${config.basic_auth ? '✅ Có' : '❌ Không'}`);
+    console.log(`   • Basic Auth: ${config.basic_auth ? '✅ Yes' : '❌ No'}`);
     console.log('');
 
-    // ─── Kết nối FTP ───
+    // ─── Connect to FTP ───
     const client = new ftp.Client();
     client.ftp.verbose = false;
 
@@ -528,7 +571,7 @@ async function runDeploy() {
 
         const ftpRoot = await client.pwd();
 
-        // 🛡️ LỚP 2: REPO LOCK (CHỐNG GHI ĐÈ NHẦM MÔI TRƯỜNG/PROJECT)
+        // 🛡️ LAYER 2: REPO LOCK (PREVENTS OVERWRITING THE WRONG ENVIRONMENT/PROJECT)
         let isFirstDeploy = false;
         try {
             await client.cd(targetDir);
@@ -545,26 +588,26 @@ async function runDeploy() {
             const lockOwner = fs.readFileSync(lockFileLocal, 'utf8').trim();
             const expectedLock = `${process.env.GITHUB_REPO}:${envName}`;
 
-            // Tương thích ngược: nếu file cũ chỉ chứa "user/repo", vẫn cho phép
+            // Backward compatibility: allow old files that contain only "user/repo"
             if (lockOwner !== expectedLock && lockOwner !== process.env.GITHUB_REPO) {
                 throw new Error(
-                    `❌ CẢNH BÁO BẢO MẬT: Thư mục [${config.project_dir}] đang thuộc về [${lockOwner}]. ` +
-                    `Hiện tại: [${expectedLock}]. HỦY DEPLOY ĐỂ TRÁNH GHI ĐÈ!`
+                    `❌ SECURITY WARNING: Directory [${config.project_dir}] belongs to [${lockOwner}]. ` +
+                    `Current: [${expectedLock}]. DEPLOY ABORTED TO PREVENT OVERWRITE!`
                 );
             }
-            console.log('✅ Khớp mã chủ quyền (.repo_lock) — an toàn.');
+            console.log('✅ Ownership lock (.repo_lock) matches — safe.');
         } catch (err) {
-            if (err.message && err.message.includes('CẢNH BÁO BẢO MẬT')) throw err;
+            if (err.message && err.message.includes('SECURITY WARNING')) throw err;
             isFirstDeploy = true;
-            console.log('ℹ️ Phát hiện deploy lần đầu (hoặc thiếu repo_lock) — sẽ setup đầy đủ.');
+            console.log('ℹ️ First deploy detected (or repo_lock missing) — running full setup.');
         }
 
         // ════════════════════════════════════════
-        // .htpasswd (chỉ tạo khi có basic_auth)
+        // .htpasswd (created only when basic_auth is set)
         // ════════════════════════════════════════
         const hasBasicAuth = !!(config.basic_auth && config.basic_auth.username && config.basic_auth.password);
         if (hasBasicAuth) {
-            console.log('🔐 Cập nhật .htpasswd...');
+            console.log('🔐 Updating .htpasswd...');
             const hashedPass = crypt(config.basic_auth.password);
             fs.writeFileSync('/tmp/.htpasswd', `${config.basic_auth.username}:${hashedPass}`);
             if (!isFirstDeploy) {
@@ -572,13 +615,13 @@ async function runDeploy() {
                 await client.uploadFrom('/tmp/.htpasswd', `${targetDir}/.htpasswd`);
             }
         } else {
-            console.log('ℹ️ Không có basic_auth — bỏ qua .htpasswd.');
+            console.log('ℹ️ No basic_auth — skipping .htpasswd.');
         }
 
         // ════════════════════════════════════════
-        // Lấy SHA commit đã deploy lần trước (từ server)
+        // Get the commit SHA of the previous deploy (from the server)
         // ════════════════════════════════════════
-        let lastDeployRef = 'HEAD~1'; // fallback mặc định
+        let lastDeployRef = 'HEAD~1'; // default fallback
         if (!isFirstDeploy) {
             try {
                 await client.cd(ftpRoot);
@@ -590,14 +633,14 @@ async function runDeploy() {
                 const lastSha = fs.readFileSync('/tmp/.last_deploy_sha', 'utf8').trim();
                 if (lastSha && /^[0-9a-f]{7,40}$/.test(lastSha)) {
                     lastDeployRef = lastSha;
-                    console.log(`📌 So sánh với deploy trước: ${lastSha.substring(0, 7)}`);
+                    console.log(`📌 Comparing with previous deploy: ${lastSha.substring(0, 7)}`);
                 }
             } catch {
-                console.log('📌 Không tìm thấy lịch sử deploy → so sánh HEAD~1');
+                console.log('📌 No deploy history found → comparing HEAD~1');
             }
         }
 
-        // ─── Tính Site URL (tương thích mọi loại Web Server / Docroot) ───
+        // ─── Compute site URL (works with any web server / docroot) ───
         const { siteUrl, webPath, extraSubPath } = resolveServerPaths(serverInfo);
         console.log(`🌐 Web Site URL: ${siteUrl}`);
         if (extraSubPath) {
@@ -605,48 +648,48 @@ async function runDeploy() {
         }
 
         // ════════════════════════════════════════
-        // CHẾ ĐỘ BẢO TRÌ (.maintenance) TRƯỚC DEPLOY
+        // MAINTENANCE MODE (.maintenance) BEFORE DEPLOY
         // ════════════════════════════════════════
         if (config.maintenance_mode !== false) {
             try {
-                console.log('🚧 Bật chế độ bảo trì (.maintenance)...');
+                console.log('🚧 Enabling maintenance mode (.maintenance)...');
                 await client.ensureDir(targetWpDir);
                 await client.cd(ftpRoot);
                 fs.writeFileSync('/tmp/.maintenance', '<?php $upgrading = time(); ?>');
                 await client.uploadFrom('/tmp/.maintenance', `${targetWpDir}/.maintenance`);
             } catch (err) {
-                console.log('ℹ️ Bỏ qua chế độ bảo trì (thư mục có thể chưa cấu hình đủ).');
+                console.log('ℹ️ Skipping maintenance mode (directory may not be fully set up).');
             }
         }
 
         // ════════════════════════════════════════
-        // CHẾ ĐỘ 1: DEPLOY LẦN ĐẦU TIÊN
-        // Upload toàn bộ WP core + theme
+        // MODE 1: FIRST DEPLOY
+        // Upload the full WP core + theme
         // ════════════════════════════════════════
         if (isFirstDeploy) {
             console.log('');
-            console.log('━━━ DEPLOY LẦN ĐẦU: Upload WP + Theme + Bảo mật ━━━');
+            console.log('━━━ FIRST DEPLOY: Upload WP + Theme + Security ━━━');
 
             await client.ensureDir(targetDir);
             await client.cd(ftpRoot);
 
-            // 1. Tạo .repo_lock
-            console.log(`🔒 Tạo .repo_lock tại ${remoteMetaDir}...`);
+            // 1. Create .repo_lock
+            console.log(`🔒 Creating .repo_lock at ${remoteMetaDir}...`);
             await client.cd(ftpRoot);
             await client.ensureDir(remoteMetaDir);
             await client.cd(ftpRoot);
             fs.writeFileSync('/tmp/.repo_lock', `${process.env.GITHUB_REPO}:${envName}`);
             await client.uploadFrom('/tmp/.repo_lock', `${remoteMetaDir}/.repo_lock`);
 
-            // 2. Upload .htpasswd (nếu có basic_auth)
+            // 2. Upload .htpasswd (if basic_auth is set)
             if (hasBasicAuth) {
                 await client.uploadFrom('/tmp/.htpasswd', `${targetDir}/.htpasswd`);
             }
 
             // 3. Upload WP + Theme (ZIP + PHP Extract)
-            console.log('🚀 Upload ZIP + Giải nén trên server...');
+            console.log('🚀 Uploading ZIP + extracting on server...');
 
-            // 3a. Dọn theme rác từ cache (chỉ giữ themeName + twenty* mặc định)
+            // 3a. Remove leftover themes from cache (keep only themeName + default twenty*)
             const themesBaseDir = path.join(sourceWpDir, 'wp-content', 'themes');
             if (fs.existsSync(themesBaseDir)) {
                 const themeDirs = fs.readdirSync(themesBaseDir, { withFileTypes: true });
@@ -654,23 +697,23 @@ async function runDeploy() {
                     if (!entry.isDirectory()) continue;
                     if (entry.name === themeName || entry.name.startsWith('twenty') || entry.name.startsWith('.')) continue;
                     const stalePath = path.join(themesBaseDir, entry.name);
-                    console.log(`🧹 Xóa theme rác từ cache: ${entry.name}`);
+                    console.log(`🧹 Removing leftover theme from cache: ${entry.name}`);
                     fs.rmSync(stalePath, { recursive: true, force: true });
                 }
             }
 
             // 3b. Zip public/
-            console.log('📦 Đang nén thư mục...');
+            console.log('📦 Zipping directory...');
             execSync(`cd "${config.source_folder}" && zip -r /tmp/_deploy.zip . -x ".*"`, { stdio: 'pipe' });
             const zipSize = (fs.statSync('/tmp/_deploy.zip').size / 1024 / 1024).toFixed(1);
             console.log(`   📦 File zip: ${zipSize}MB`);
 
             // 3b. Upload zip qua FTP
-            console.log('⬆️ Upload zip lên server...');
+            console.log('⬆️ Uploading zip to server...');
             await client.uploadFrom('/tmp/_deploy.zip', `${targetDir}/_deploy.zip`);
-            console.log('   ✅ Upload zip hoàn tất!');
+            console.log('   ✅ Zip upload complete!');
 
-            // 3c. Tạo PHP extract script (có secret token bảo vệ)
+            // 3c. Create the PHP extract script (protected by a secret token)
             const token = crypto.randomBytes(32).toString('hex');
             const extractPhp = [
                 '<?php',
@@ -696,32 +739,32 @@ async function runDeploy() {
             await client.uploadFrom('/tmp/_extract.php', `${targetDir}/_extract.php`);
 
             const extractUrl = `${siteUrl}/${config.project_dir}/_extract.php?t=${token}`;
-            console.log(`🔧 Gọi extract: ${siteUrl}/${config.project_dir}/_extract.php`);
+            console.log(`🔧 Calling extract: ${siteUrl}/${config.project_dir}/_extract.php`);
 
-            // 3e. Gọi HTTP để giải nén
+            // 3e. Call over HTTP to extract
             let serverExtractedDir = '';
             try {
                 const extractResult = await httpGet(extractUrl);
 
                 if (extractResult.body && extractResult.body.startsWith('OK')) {
-                    console.log('✅ Giải nén thành công! (zip + script đã tự xóa)');
+                    console.log('✅ Extracted! (zip + script removed themselves)');
                     if (extractResult.body.includes(':')) {
                         serverExtractedDir = extractResult.body.split(':')[1].trim();
-                        console.log(`   📍 Phát hiện đường dẫn tuyệt đối máy chủ: ${serverExtractedDir}`);
+                        console.log(`   📍 Detected absolute server path: ${serverExtractedDir}`);
                     }
                 } else {
-                    throw new Error(`Server trả về: ${extractResult.status} - ${extractResult.body}`);
+                    throw new Error(`Server returned: ${extractResult.status} - ${extractResult.body}`);
                 }
             } catch (extractErr) {
-                console.error(`⚠️ Extract lỗi: ${extractErr.message}`);
-                console.log('↩️ Fallback: Xóa zip/script + Upload từng file...');
+                console.error(`⚠️ Extract failed: ${extractErr.message}`);
+                console.log('↩️ Fallback: delete zip/script + upload files one by one...');
                 try { await client.remove(`${targetDir}/_deploy.zip`); } catch {}
                 try { await client.remove(`${targetDir}/_extract.php`); } catch {}
                 await uploadDirectory(client, config.source_folder, targetDir, ftpRoot);
             }
 
-            // 4. Tạo .htaccess chuẩn WordPress (kèm Basic Auth nếu có) và bridge index.php
-            console.log('📝 Cấu hình .htaccess và index.php cho site...');
+            // 4. Create a standard WordPress .htaccess (with Basic Auth if set) and the bridge index.php
+            console.log('📝 Configuring .htaccess and index.php for the site...');
 
             // WordPress permalink rules cho root
             const wpRootRules = [
@@ -748,6 +791,7 @@ async function runDeploy() {
             ].join('\n');
 
             let basicAuthBlock = '';
+            let basicAuthBody = '';
             if (hasBasicAuth) {
                 let authFilePath = '';
                 if (serverExtractedDir) {
@@ -763,18 +807,17 @@ async function runDeploy() {
                     authFilePath = `${targetDir}/.htpasswd`;
                 }
 
-                basicAuthBlock = [
-                    '# === Basic Auth ===',
+                basicAuthBody = [
                     'AuthType Basic',
                     'AuthName "Restricted Area"',
                     `AuthUserFile ${authFilePath}`,
                     'Require valid-user',
-                    '# ==================',
                 ].join('\n');
+                basicAuthBlock = basicAuthBody;
             }
 
             if (config.folder_wp) {
-                // WordPress permalink rules cho subfolder WP (relative rewrite, hỗ trợ mọi cấp thư mục)
+                // WordPress permalink rules for a WP subfolder (relative rewrite, any directory depth)
                 const wpSubRules = [
                     '# BEGIN WordPress',
                     '<IfModule mod_rewrite.c>',
@@ -791,84 +834,78 @@ async function runDeploy() {
                 // a) targetWpDir/.htaccess cho WordPress subfolder
                 try {
                     await client.ensureDir(targetWpDir);
-                    fs.writeFileSync('/tmp/.htaccess_wp', wpSubRules + '\n');
+                    fs.writeFileSync('/tmp/.htaccess_wp', await mergeWithServer(client, ftpRoot, `${targetWpDir}/.htaccess`, '', wpSubRules));
                     await client.uploadFrom('/tmp/.htaccess_wp', `${targetWpDir}/.htaccess`);
                     try { await client.send(`SITE CHMOD 644 ${targetWpDir}/.htaccess`); } catch {}
-                    console.log(`   ✅ Đã cập nhật WordPress .htaccess tại ${targetWpDir}/.htaccess`);
+                    console.log(`   ✅ Updated WordPress .htaccess at ${targetWpDir}/.htaccess`);
                 } catch (errWp) {
-                    console.error(`   ⚠️ Không thể tạo .htaccess cho WP: ${errWp.message}`);
+                    console.error(`   ⚠️ Could not create WP .htaccess: ${errWp.message}`);
                 }
 
                 // b) targetDir/.htaccess (root): Auth + WP Root rewrite rules
-                const rootHtaccessContent = basicAuthBlock
-                    ? basicAuthBlock + '\n\n' + wpRootRules + '\n'
-                    : wpRootRules + '\n';
+                const rootHtaccessContent = await mergeWithServer(client, ftpRoot, `${targetDir}/.htaccess`, basicAuthBody, wpRootRules);
                 try {
                     fs.writeFileSync('/tmp/.htaccess_root', rootHtaccessContent);
                     await client.uploadFrom('/tmp/.htaccess_root', `${targetDir}/.htaccess`);
                     try { await client.send(`SITE CHMOD 644 ${targetDir}/.htaccess`); } catch {}
-                    console.log(`   ✅ Đã cập nhật root .htaccess (RewriteBase /) tại ${targetDir}/.htaccess`);
+                    console.log(`   ✅ Updated root .htaccess (RewriteBase /) at ${targetDir}/.htaccess`);
                 } catch (errRoot) {
-                    console.error(`   ⚠️ Không thể tạo root .htaccess: ${errRoot.message}`);
+                    console.error(`   ⚠️ Could not create root .htaccess: ${errRoot.message}`);
                 }
 
-                // c) targetDir/index.php (root): Đồng bộ file root index.php từ build output
+                // c) targetDir/index.php (root): sync the root index.php from the build output
                 const localIndexPhp = path.join(config.source_folder, 'index.php');
                 if (fs.existsSync(localIndexPhp)) {
                     try {
                         await client.uploadFrom(localIndexPhp, `${targetDir}/index.php`);
                         try { await client.send(`SITE CHMOD 644 ${targetDir}/index.php`); } catch {}
-                        console.log(`   ✅ Đã đồng bộ root index.php bridge → ${config.folder_wp}/wp-blog-header.php`);
+                        console.log(`   ✅ Synced root index.php bridge → ${config.folder_wp}/wp-blog-header.php`);
                     } catch (errBridge) {
-                        console.error(`   ⚠️ Không thể upload bridge index.php: ${errBridge.message}`);
+                        console.error(`   ⚠️ Could not upload bridge index.php: ${errBridge.message}`);
                     }
                 }
             } else {
-                let htaccessContent = basicAuthBlock
-                    ? basicAuthBlock + '\n\n' + wpRootRules + '\n'
-                    : wpRootRules + '\n';
+                const htaccessContent = await mergeWithServer(client, ftpRoot, `${targetDir}/.htaccess`, basicAuthBody, wpRootRules);
 
-                // Kiểm tra nếu server đã có .htaccess (từ lần cài WP trước)
+                // Check whether the server already has a .htaccess (from a previous WP install)
                 try {
                     await client.downloadTo('/tmp/.htaccess_existing', `${targetDir}/.htaccess`);
                     const existingContent = fs.readFileSync('/tmp/.htaccess_existing', 'utf8');
-                    // Nếu file đã đầy đủ (có cả auth + WP rules), giữ nguyên
-                    const needsAuth = hasBasicAuth && !existingContent.includes('AuthType Basic');
-                    const needsWP = !existingContent.includes('# BEGIN WordPress');
-                    if (!needsAuth && !needsWP) {
-                        console.log('   ℹ️ .htaccess đã đầy đủ — giữ nguyên.');
+                    // If the file is complete (auth + WP rules), keep it
+                    if (existingContent === htaccessContent) {
+                        console.log('   ℹ️ .htaccess is complete — kept as is.');
                     } else {
-                        // Ghi đè bằng bản hoàn chỉnh
+                        // Overwrite with the complete version
                         fs.writeFileSync('/tmp/.htaccess', htaccessContent);
                         await client.uploadFrom('/tmp/.htaccess', `${targetDir}/.htaccess`);
                         try { await client.send(`SITE CHMOD 644 ${targetDir}/.htaccess`); } catch {}
-                        console.log('   ✅ Đã cập nhật .htaccess (Auth + WP Permalinks).');
+                        console.log('   ✅ Updated .htaccess (Auth + WP Permalinks).');
                     }
                 } catch {
-                    // Server chưa có .htaccess → tạo mới hoàn chỉnh
+                    // No .htaccess on server → create a complete one
                     fs.writeFileSync('/tmp/.htaccess', htaccessContent);
                     await client.uploadFrom('/tmp/.htaccess', `${targetDir}/.htaccess`);
                     try { await client.send(`SITE CHMOD 644 ${targetDir}/.htaccess`); } catch {}
-                    console.log('   ✅ Đã tạo .htaccess mới (Auth + WP Permalinks).');
+                    console.log('   ✅ Created new .htaccess (Auth + WP Permalinks).');
                 }
             }
 
             console.log('');
-            console.log('✅ Hoàn thành Deploy lần đầu!');
+            console.log('✅ First deploy complete!');
             console.log('');
-            console.log('📝 BƯỚC TIẾP THEO (thủ công):');
-            console.log('   1. FTP vào server → tạo wp-config.php (copy từ wp-config-sample.php)');
-            console.log('   2. Tạo database MySQL trên hosting');
-            console.log('   3. Mở browser → truy cập URL → hoàn thành cài đặt WordPress');
+            console.log('📝 NEXT STEPS (manual):');
+            console.log('   1. FTP into the server → create wp-config.php (copy from wp-config-sample.php)');
+            console.log('   2. Create a MySQL database on the hosting');
+            console.log('   3. Open the URL in a browser → finish the WordPress installation');
         }
 
         // ════════════════════════════════════════
-        // CHẾ ĐỘ 2: INCREMENTAL DEPLOY
-        // Chỉ upload file thay đổi trong theme
+        // MODE 2: INCREMENTAL DEPLOY
+        // Upload only changed theme files
         // ════════════════════════════════════════
         else {
             console.log('');
-            console.log('━━━ CẬP NHẬT: Chỉ đẩy file thay đổi trong theme ━━━');
+            console.log('━━━ UPDATE: Push only changed theme files ━━━');
 
             const themeLocalDir = path.join(sourceWpDir, 'wp-content', 'themes', themeName);
             await client.cd(ftpRoot);
@@ -877,31 +914,31 @@ async function runDeploy() {
             try {
                 const commitCount = execSync('git rev-list --count HEAD').toString().trim();
                 if (parseInt(commitCount, 10) < 2) {
-                    console.log('ℹ️ Chỉ có 1 commit — upload toàn bộ theme...');
+                    console.log('ℹ️ Only 1 commit — uploading the full theme...');
                     await uploadDirectory(client, themeLocalDir, themeRemoteDir, ftpRoot);
-                    console.log('✅ Hoàn thành!');
+                    console.log('✅ Done!');
                 } else {
-                    // Diff trên src/ — so sánh từ lần deploy trước
+                    // Diff on src/ — compared with the previous deploy
                     diffOutput = execSync(`git diff --name-status ${lastDeployRef} HEAD -- src/`).toString().trim();
                 }
             } catch (gitErr) {
-                console.error(`⚠️ Git diff lỗi: ${gitErr.message}`);
-                console.log('ℹ️ Fallback: Upload toàn bộ theme...');
+                console.error(`⚠️ Git diff failed: ${gitErr.message}`);
+                console.log('ℹ️ Fallback: uploading the full theme...');
                 await uploadDirectory(client, themeLocalDir, themeRemoteDir, ftpRoot);
-                console.log('✅ Hoàn thành!');
+                console.log('✅ Done!');
             }
 
             if (!diffOutput) {
-                console.log('ℹ️ Không có thay đổi trong src/ — kiểm tra file khác...');
+                console.log('ℹ️ No changes in src/ — checking other files...');
 
-                // Kiểm tra nếu thay đổi ở deploy-config, scripts, etc.
+                // Check for changes in deploy-config, scripts, etc.
                 const otherDiff = execSync(`git diff --name-status ${lastDeployRef} HEAD`).toString().trim();
                 if (!otherDiff) {
-                    console.log('ℹ️ Không có thay đổi nào.');
-                    // Vẫn cần kiểm tra plugins trước khi return
+                    console.log('ℹ️ No changes.');
+                    // Still need to check plugins before returning
                 }
 
-                // Nếu chỉ đổi config/scripts → không cần deploy theme
+                // If only config/scripts changed → no theme deploy needed
                 const hasNonSrcChanges = otherDiff.split('\n').some(line => {
                     const filePath = line.split(/\t/)[1] || '';
                     return !filePath.startsWith('src/') &&
@@ -911,14 +948,14 @@ async function runDeploy() {
                            filePath !== '.gitignore';
                 });
 
-                // Kiểm tra plugins/ có thay đổi không
+                // Check whether plugins/ changed
                 const hasPluginChanges = otherDiff.split('\n').some(line => {
                     const filePath = line.split(/\t/)[1] || '';
                     return filePath.startsWith('plugins/') || filePath.startsWith('dev_plugins/');
                 });
 
                 if (!hasNonSrcChanges && !hasPluginChanges) {
-                    console.log('ℹ️ Chỉ thay đổi config/scripts — không cần deploy theme.');
+                    console.log('ℹ️ Only config/scripts changed — no theme deploy needed.');
                     return;
                 }
             }
@@ -934,6 +971,15 @@ async function runDeploy() {
             // Upload changed files
             for (const item of changes.upload) {
                 const remotePath = `${themeRemoteDir}/${item.remote}`;
+                if (isRuntimeData(item.remote)) {
+                    await client.cd(ftpRoot);
+                    const exists = await client.size(remotePath).then(() => true, () => false);
+                    if (exists) {
+                        console.log(`   🛡️ Kept server data: ${item.remote}`);
+                        skipCount++;
+                        continue;
+                    }
+                }
                 const remoteFileDir = path.posix.dirname(remotePath);
                 await client.ensureDir(remoteFileDir);
                 await client.cd(ftpRoot);
@@ -942,52 +988,53 @@ async function runDeploy() {
                 uploadCount++;
             }
 
-            // Delete removed files (chỉ trong theme, bảo vệ WP core)
+            // Delete removed files (theme only, protects WP core)
             if (config.allow_purge === false) {
-                console.log('   ℹ️ Cờ allow_purge = false: Bỏ qua quá trình xoá file mồ côi (bảo vệ thư mục đích).');
+                console.log('   ℹ️ allow_purge = false: skipping orphan file deletion (protects the target directory).');
                 skipCount += changes.delete.length;
             } else {
                 for (const delRel of changes.delete) {
-                    // 🛡️ LỚP 3: Chỉ xoá trong theme directory
+                    if (isRuntimeData(delRel)) { skipCount++; continue; }
+                    // 🛡️ LAYER 3: Delete only inside the theme directory
                     const remotePath = `${themeRemoteDir}/${delRel}`;
                     try {
                         await client.remove(remotePath);
-                        console.log(`   🗑️ Đã xóa: ${delRel}`);
+                        console.log(`   🗑️ Deleted: ${delRel}`);
                         deleteCount++;
                     } catch {
-                        // File có thể không tồn tại trên server
+                        // The file may not exist on the server
                     }
                 }
 
-                // So sánh và quét sạch toàn bộ file/thư mục thừa trên server FTP để đồng bộ với local
+                // Compare and remove all stale files/directories on the FTP server to match local
                 try {
                     await purgeStaleRemoteFilesFTP(client, themeLocalDir, themeRemoteDir, ftpRoot);
                 } catch (cleanErr) {
-                    console.log(`   ℹ️ Không thể quét dọn file/thư mục thừa: ${cleanErr.message}`);
+                    console.log(`   ℹ️ Could not clean up stale files/directories: ${cleanErr.message}`);
                 }
             }
 
             if (changes.scssChanged) {
-                console.log('   📝 SCSS thay đổi → đã upload tất cả CSS files.');
+                console.log('   📝 SCSS changed → uploaded all CSS files.');
             }
 
             console.log('');
-            console.log(`📊 Kết quả: ${uploadCount} upload, ${deleteCount} xóa, ${skipCount} bảo vệ.`);
-            console.log('✅ Hoàn thành Cập nhật Theme!');
+            console.log(`📊 Result: ${uploadCount} uploaded, ${deleteCount} deleted, ${skipCount} protected.`);
+            console.log('✅ Theme update complete!');
 
-            // ── Upload Plugins (chỉ plugin được quản lý trong plugins/ source) ──
+            // ── Upload Plugins (only plugins managed in the plugins/ source) ──
             const pluginsSrcDir = path.resolve('plugins');
             const pluginsLocalDir = path.join(sourceWpDir, 'wp-content', 'plugins');
             const pluginsRemoteDir = `${targetWpDir}/wp-content/plugins`;
 
             if (fs.existsSync(pluginsSrcDir) && fs.existsSync(pluginsLocalDir)) {
-                // Lấy danh sách plugin ta quản lý (top-level entries trong plugins/)
+                // List the plugins we manage (top-level entries in plugins/)
                 const managedPlugins = fs.readdirSync(pluginsSrcDir, { withFileTypes: true })
                     .map(e => e.name);
 
                 if (managedPlugins.length > 0) {
                     console.log('');
-                    console.log(`📦 Upload Plugins (${managedPlugins.length} plugin quản lý)...`);
+                    console.log(`📦 Uploading plugins (${managedPlugins.length} managed)...`);
 
                     let pluginUploadCount = 0;
                     for (const pluginName of managedPlugins) {
@@ -999,8 +1046,11 @@ async function runDeploy() {
                         const stat = fs.statSync(localPluginPath);
                         if (stat.isDirectory()) {
                             await uploadDirectory(client, localPluginPath, remotePluginPath, ftpRoot);
+                            if (config.allow_purge !== false) {
+                                await purgeStaleRemoteFilesFTP(client, localPluginPath, remotePluginPath, ftpRoot, isPluginRuntimeData);
+                            }
                         } else {
-                            // File lẻ (vd: hello.php)
+                            // Single file (e.g. hello.php)
                             const remoteFileDir = path.posix.dirname(remotePluginPath);
                             await client.ensureDir(remoteFileDir);
                             await client.cd(ftpRoot);
@@ -1009,18 +1059,18 @@ async function runDeploy() {
                         }
                         pluginUploadCount++;
                     }
-                    console.log(`✅ Hoàn thành Upload ${pluginUploadCount} plugin!`);
+                    console.log(`✅ Uploaded ${pluginUploadCount} plugins!`);
                 }
             }
         }
 
         console.log('');
         // ════════════════════════════════════════
-        // TẮT CHẾ ĐỘ BẢO TRÌ
+        // DISABLE MAINTENANCE MODE
         // ════════════════════════════════════════
         if (config.maintenance_mode !== false) {
             try {
-                console.log('🚧 Tắt chế độ bảo trì...');
+                console.log('🚧 Disabling maintenance mode...');
                 await client.cd(ftpRoot);
                 await client.remove(`${targetWpDir}/.maintenance`);
             } catch { /* ignore */ }
@@ -1030,57 +1080,22 @@ async function runDeploy() {
         // MAILFORM PRO - AUTO CHMOD (VIA PHP)
         // ════════════════════════════════════════
         console.log('');
-        console.log('🔧 Cấp quyền tự động cho MailformPro (nếu có)...');
-        const chmodToken = crypto.randomBytes(16).toString('hex');
-        const chmodPhp = [
-            '<?php',
-            'error_reporting(0);',
-            'register_shutdown_function(function() { @unlink(__FILE__); });',
-            'if (($_GET["t"] ?? "") !== "' + chmodToken + '") { http_response_code(403); die("Forbidden"); }',
-            'try {',
-            '    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(__DIR__, RecursiveDirectoryIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);',
-            '    foreach ($iterator as $item) {',
-            '        // Ignore core WP directories for speed and safety',
-            '        if ($item->isDir() && in_array($item->getFilename(), ["wp-admin", "wp-includes"])) {',
-            '            continue;',
-            '        }',
-            '        if ($item->isDir() && $item->getFilename() === "mailformpro") {',
-            '            $mfp_dir = $item->getPathname();',
-            '            @chmod($mfp_dir, 0755);',
-            '            if (is_dir($mfp_dir . "/data")) @chmod($mfp_dir . "/data", 0777);',
-            '            if (file_exists($mfp_dir . "/mailformpro.cgi")) @chmod($mfp_dir . "/mailformpro.cgi", 0755);',
-            '            $parent_dir = dirname($mfp_dir);',
-            '            if (is_dir($parent_dir . "/iplogs")) {',
-            '                @chmod($parent_dir . "/iplogs", 0755);',
-            '                if (file_exists($parent_dir . "/iplogs/iplogs.cgi")) @chmod($parent_dir . "/iplogs/iplogs.cgi", 0755);',
-            '                if (file_exists($parent_dir . "/iplogs/iplogs.dat.cgi")) @chmod($parent_dir . "/iplogs/iplogs.dat.cgi", 0777);',
-            '            }',
-            '        }',
-            '    }',
-            '} catch (Exception $e) {}',
-            'echo "OK";',
-        ].join('\n');
-
-        fs.writeFileSync('/tmp/_mfp_chmod.php', chmodPhp);
-        await client.cd(ftpRoot);
-        await client.ensureDir(targetDir);
-        await client.cd(ftpRoot);
-        await client.uploadFrom('/tmp/_mfp_chmod.php', `${targetDir}/_mfp_chmod.php`);
-
-        try {
-            const chmodUrl = `${siteUrl}/${config.project_dir}/_mfp_chmod.php?t=${chmodToken}`;
-            const chmodResult = await httpGet(chmodUrl);
-            if (chmodResult.body === 'OK') {
-                console.log('   ✅ Đã quét và cấp quyền MailformPro thành công.');
-            }
-        } catch(e) {
-            console.log('   ℹ️ Bỏ qua (không có MailformPro hoặc không quét được).');
-        } finally {
-            try { await client.remove(`${targetDir}/_mfp_chmod.php`); } catch {}
+        console.log(`🔧 Mailform Pro permissions (mode: ${config.mailformpro_permissions})...`);
+        const themeLocalForMfp = path.join(sourceWpDir, 'wp-content', 'themes', themeName);
+        const themeRemoteForMfp = `${targetWpDir}/wp-content/themes/${themeName}`;
+        const mfpResult = await applyMailformproPermissions(client, ftpRoot, themeLocalForMfp, themeRemoteForMfp, config.mailformpro_permissions);
+        if (mfpResult.total === 0) {
+            console.log('   ℹ️ Mailform Pro is not used in this theme.');
+        } else if (mfpResult.failed.length === 0) {
+            console.log(`   ✅ Mailform Pro permissions applied (${mfpResult.total} paths).`);
+        } else {
+            for (const item of mfpResult.failed.slice(0, 10)) console.error(`   ❌ ${item.rel}: SITE CHMOD ${item.octal} failed (${item.reason})`);
+            console.error(`   ❌ ${mfpResult.failed.length} of ${mfpResult.total} Mailform Pro path(s) could not be changed. Set them in the server file manager, or set mailformpro_permissions in deploy-config.json.`);
+            process.exitCode = 1;
         }
 
         // ════════════════════════════════════════
-        // HEALTH CHECK — Kiểm tra site sau deploy
+        // HEALTH CHECK — Check the site after deploy
         // ════════════════════════════════════════
         console.log('');
         console.log('🏥 Health Check...');
@@ -1088,22 +1103,22 @@ async function runDeploy() {
         try {
             const health = await httpGet(healthUrl);
             if (health.status >= 500) {
-                console.error(`⚠️ CẢNH BÁO: Site trả về lỗi ${health.status} sau deploy!`);
+                console.error(`⚠️ WARNING: Site returned error ${health.status} after deploy!`);
                 console.error(`   URL: ${healthUrl}`);
-                console.error(`   Kiểm tra: wp-config.php, database, file permissions.`);
+                console.error(`   Check: wp-config.php, database, file permissions.`);
             } else if (health.status === 401) {
-                console.log(`✅ Site respond (401 — Basic Auth đang hoạt động)`);
+                console.log(`✅ Site responded (401 — Basic Auth is active)`);
             } else if (health.status >= 200 && health.status < 400) {
                 console.log(`✅ Site respond OK (${health.status})`);
             } else {
                 console.log(`ℹ️ Site respond: ${health.status}`);
             }
         } catch (healthErr) {
-            console.log(`ℹ️ Health check không thể kết nối: ${healthErr.message}`);
-            console.log(`   (Không ảnh hưởng deploy — có thể do DNS/firewall)`);
+            console.log(`ℹ️ Health check could not connect: ${healthErr.message}`);
+            console.log(`   (Does not affect the deploy — possibly DNS/firewall)`);
         }
 
-        // Lưu commit SHA hiện tại lên server (để lần deploy sau so sánh chính xác)
+        // Save the current commit SHA on the server (so the next deploy compares accurately)
         try {
             const currentSha = execSync('git rev-parse HEAD').toString().trim();
             fs.writeFileSync('/tmp/.last_deploy_sha', currentSha);
@@ -1111,21 +1126,21 @@ async function runDeploy() {
             await client.ensureDir(remoteMetaDir);
             await client.cd(ftpRoot);
             await client.uploadFrom('/tmp/.last_deploy_sha', `${remoteMetaDir}/.last_deploy_sha`);
-            console.log(`📌 Đã lưu deploy marker: ${currentSha.substring(0, 7)}`);
+            console.log(`📌 Saved deploy marker: ${currentSha.substring(0, 7)}`);
         } catch {
-            console.log('⚠️ Không thể lưu deploy marker (không ảnh hưởng deploy).');
+            console.log('⚠️ Could not save deploy marker (does not affect the deploy).');
         }
     } catch (error) {
         console.error('');
         console.error('╔══════════════════════════════════════╗');
-        console.error('║         ❌ LỖI HỆ THỐNG             ║');
+        console.error('║         ❌ SYSTEM ERROR             ║');
         console.error('╚══════════════════════════════════════╝');
         console.error(error.message);
         process.exit(1);
     } finally {
         client.close();
         console.log('');
-        console.log('🔌 Đã ngắt kết nối FTP.');
+        console.log('🔌 FTP disconnected.');
     }
 }
 

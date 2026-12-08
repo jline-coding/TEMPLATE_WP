@@ -6,9 +6,9 @@
  */
 
 // =============================================================================
-// 1. BẢO VỆ PRODUCTION & CHỐNG ẢNH HƯỞNG SITE CHÍNH
+// 1. ACCESS GUARD (dev-only page: scripts/build.js removes it from production builds)
 // =============================================================================
-// Chỉ cho phép truy cập ở môi trường Local/Development hoặc Admin đã đăng nhập
+// Only local/development environments or a logged-in administrator can open it
 $is_local_env = in_array( $_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1', 'localhost'] )
     || ( defined( 'WP_DEBUG' ) && WP_DEBUG )
     || ( defined( 'WP_ENVIRONMENT_TYPE' ) && in_array( wp_get_environment_type(), ['local', 'development'] ) );
@@ -22,14 +22,14 @@ if ( ! $is_local_env && ! current_user_can( 'manage_options' ) ) {
     exit;
 }
 
-// Chặn triệt để Googlebot và công cụ tìm kiếm index trang nội bộ này
+// Keep search engines from indexing this internal page
 add_action( 'wp_head', function() {
     echo '<meta name="robots" content="noindex, nofollow">' . "\n";
 }, 1 );
 
 // =============================================================================
-// 2. TỰ ĐỘNG QUÉT & LẤY TRỰC TIẾP TÊN FILE TRONG includes/components/
-// Người dùng thêm bất kỳ file .php nào vào thư mục này sẽ tự động xuất hiện trên sidebar & content!
+// 2. SCAN includes/components/ AND USE THE FILE NAMES DIRECTLY
+// Any .php file added to that folder appears in the sidebar and the content automatically.
 // =============================================================================
 function cs_get_dynamic_component_modules() {
     $components_dir = get_template_directory() . '/includes/components';
@@ -55,24 +55,24 @@ function cs_get_dynamic_component_modules() {
         $file_path = $components_dir . '/' . $file;
         if ( ! is_file( $file_path ) ) continue;
 
-        // Chỉ lấy các file .php (bỏ qua file ẩn hoặc file tạm)
+        // Only .php files (skip hidden and temporary files)
         if ( strtolower( pathinfo( $file, PATHINFO_EXTENSION ) ) !== 'php' ) continue;
         if ( str_starts_with( $file, '.' ) || str_starts_with( $file, '~' ) ) continue;
 
-        // Lấy trực tiếp tên file (slug và title)
+        // The file name is the slug and the title
         $slug  = pathinfo( $file, PATHINFO_FILENAME );
         $title = $slug; 
 
-        // Đọc nội dung file để phân loại theo FLOCSS:
-        // c-* (Components) hay l-* (Layout & Structure)
+        // Read the file to classify it by FLOCSS prefix:
+        // c-* (Components) or l-* (Layout & Structure)
         $content = file_get_contents( $file_path );
-        $type = 'component'; // Mặc định là Component (c-*)
+        $type = 'component'; // Default: Component (c-*)
 
-        // Kiểm tra class layout l-* gốc (loại trừ l-container)
+        // Root l-* layout class (l-container excluded)
         $has_layout_class = (bool) preg_match( '/\bclass=["\'][^"\']*\bl-(?!container\b)[a-zA-Z0-9_-]+/i', $content );
         $has_component_class = (bool) preg_match( '/\bclass=["\'][^"\']*\bc-[a-zA-Z0-9_-]+/i', $content );
 
-        // Các slug layout tiêu chuẩn
+        // Standard layout slugs
         $known_layout_slugs = ['flexs', 'grids', 'tbls', 'flex', 'grid', 'table', 'tables', 'layout', 'layouts'];
 
         if ( in_array( strtolower( $slug ), $known_layout_slugs, true ) || str_starts_with( strtolower( $slug ), 'l-' ) ) {
@@ -80,7 +80,7 @@ function cs_get_dynamic_component_modules() {
         } elseif ( $has_layout_class && ! $has_component_class ) {
             $type = 'layout';
         } elseif ( $has_layout_class && $has_component_class ) {
-            // Nếu có cả 2, kiểm tra class FLOCSS chính xuất hiện đầu tiên
+            // Both present: the first FLOCSS class decides
             if ( preg_match( '/\bclass=["\'][^"\']*\b([cl])-(?!container\b)[a-zA-Z0-9_-]+/i', $content, $m ) ) {
                 $type = ( strtolower( $m[1] ) === 'l' ) ? 'layout' : 'component';
             }
@@ -100,7 +100,7 @@ function cs_get_dynamic_component_modules() {
         }
     }
 
-    // Sắp xếp tự nhiên theo tên file a-z trong từng nhóm
+    // Natural a-z sort by file name within each group
     usort( $components, function( $a, $b ) {
         return strnatcasecmp( $a['slug'], $b['slug'] );
     } );
@@ -109,7 +109,7 @@ function cs_get_dynamic_component_modules() {
         return strnatcasecmp( $a['slug'], $b['slug'] );
     } );
 
-    // Xếp Components (c-*) TRÊN Layout & Structure (l-*)
+    // Components (c-*) come before Layout & Structure (l-*)
     $ordered_all = array_merge( $components, $layouts );
 
     return [
@@ -119,7 +119,7 @@ function cs_get_dynamic_component_modules() {
     ];
 }
 
-// Quét toàn bộ component trực tiếp từ thư mục includes/components/
+// Scan every component in includes/components/
 $component_data  = cs_get_dynamic_component_modules();
 $components_list = $component_data['components'];
 $layouts_list    = $component_data['layouts'];
@@ -130,7 +130,7 @@ get_header();
 ?>
 
 <script>
-    // Đảm bảo body có class định danh cho trang showcase (không ảnh hưởng trang khác)
+    // Mark the body of the showcase page (other pages are not affected)
     if (document.body) {
         document.body.classList.add('is-component-showcase-page');
     }
@@ -141,7 +141,7 @@ get_header();
    COMPONENT SHOWCASE - SCOPED CSS (ISOLATED TO NOT AFFECT THE MAIN SITE)
    ========================================================================== */
 
-/* Ẩn Header, Footer, Banner Cookie của theme chính CHỈ RIÊNG trên trang này */
+/* Hide the theme header, footer and cookie banner on this page only */
 body:has(.cs-app) .c-header,
 body:has(.cs-app) .c-footer,
 body:has(.cs-app) .c-cookiewrap,
@@ -170,7 +170,7 @@ body.is-component-showcase-page .l-wrapper {
 
 html:has(.cs-app),
 html.is-component-showcase-page {
-    scroll-behavior: auto !important; /* Tránh xung đột với smooth scroll JS */
+    scroll-behavior: auto !important; /* Avoid conflicts with the smooth-scroll script */
 }
 
 /* Base Container */
@@ -515,7 +515,7 @@ html.is-component-showcase-page {
     width: 100%;
 }
 
-/* Khối p-component__item--inline-block: Item hiển thị DẠNG 2 CỘT */
+/* p-component__item--inline-block: items in TWO COLUMNS */
 .cs-cards-group--inline-block {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -543,7 +543,7 @@ html.is-component-showcase-page {
     box-shadow: 0 6px 14px -3px rgba(0, 0, 0, 0.06);
 }
 
-/* Khối p-component__item: Item hiển thị dạng FULL WIDTH (như Hình 1) */
+/* p-component__item: FULL WIDTH items */
 .cs-card--full {
     width: 100%;
     flex: 0 0 100%;
@@ -556,7 +556,7 @@ html.is-component-showcase-page {
     width: 100%;
 }
 
-/* Khối p-component__item--inline-block: Card hiển thị dạng 2 CỘT */
+/* p-component__item--inline-block: cards in TWO COLUMNS */
 .cs-card--inline-block {
     width: 100%;
     min-width: 0;
@@ -572,7 +572,7 @@ html.is-component-showcase-page {
     width: 100%;
 }
 
-/* Card Header: Tiêu đề bên trái, nút thao tác bên phải */
+/* Card header: title on the left, actions on the right */
 .cs-card__header {
     display: flex;
     align-items: center;
@@ -604,7 +604,7 @@ html.is-component-showcase-page {
     flex-shrink: 0;
 }
 
-/* Card Footer: Class nằm giữa footer */
+/* Card footer: classes centred */
 .cs-card__footer {
     display: flex;
     justify-content: center;
@@ -815,7 +815,7 @@ html.is-component-showcase-page {
 
 <div class="cs-app">
     <!-- =======================================================
-         FIXED SIDEBAR (TỰ ĐỘNG LẤY TÊN FILE TRỰC TIẾP)
+         FIXED SIDEBAR (FILE NAMES READ DIRECTLY)
          ======================================================= -->
     <aside class="cs-sidebar">
         <div class="cs-sidebar__header">
@@ -880,7 +880,7 @@ html.is-component-showcase-page {
     </aside>
 
     <!-- =======================================================
-         MAIN WORKSPACE: TỰ ĐỘNG TẠO SECTION TỪ FILE PHP
+         MAIN WORKSPACE: ONE SECTION PER PHP FILE
          ======================================================= -->
     <main class="cs-main">
         <header class="cs-topbar">
@@ -890,7 +890,7 @@ html.is-component-showcase-page {
             </div>
         </header>
 
-        <!-- DYNAMIC SECTIONS: TỰ ĐỘNG SINH SECTION THEO TỪNG FILE QUÉT ĐƯỢC -->
+        <!-- DYNAMIC SECTIONS: ONE SECTION PER SCANNED FILE -->
         <?php if ( empty( $ordered_all ) ) : ?>
             <div style="background: #fff; border: 1px dashed #cbd5e1; padding: 40px; border-radius: 8px; text-align: center; color: #64748b;">
                 <h3>Chưa có component nào</h3>
@@ -918,9 +918,9 @@ html.is-component-showcase-page {
 <script>
 /* ==========================================================================
    UNIVERSAL COMPONENT EXTRACTOR & SHOWCASE ENGINE (PRO)
-   - Zero hardcoding: tự động bóc tách mọi component mang class c-* hoặc l-*
-   - Interactive class tags: click bất kỳ class token nào để copy ngay lập tức
-   - Viewport & background switcher cho kiểm tra responsive thời gian thực
+   - Zero hardcoding: extracts every element with a c-* or l-* class
+   - Interactive class tags: click any class token to copy it
+   - Viewport & background switcher for live responsive checks
    ========================================================================== */
 (function() {
     let toastTimeout = null;
@@ -1011,7 +1011,7 @@ html.is-component-showcase-page {
         btn.textContent = code.classList.contains('is-open') ? 'Hide Code' : 'Code';
     };
 
-    // Định dạng tiêu đề component từ các class FLOCSS
+    // Build a component title from its FLOCSS classes
     function formatComponentTitle(fullClass) {
         if (!fullClass) return 'Component';
         const tokens = fullClass.split(/\s+/).filter(c => /^[cl]-/.test(c) && c !== 'l-container');
@@ -1052,7 +1052,7 @@ html.is-component-showcase-page {
         return formatted || primary;
     }
 
-    // Chuẩn hóa lùi đầu dòng (de-indent) sao cho thẻ ngoài cùng ở cột 0 và các thẻ con đều thụt lề chuẩn
+    // De-indent so the outer tag starts at column 0 and children keep their relative indentation
     function normalizeIndentation(html) {
         if (!html) return '';
         const trimmed = html.trim();
@@ -1093,7 +1093,7 @@ html.is-component-showcase-page {
         return trimmed;
     }
 
-    // Xây dựng Card động với từng class badge có thể click để copy
+    // Build a card whose class badges copy on click
     function buildCard(el, title, fullClass, isInline = false) {
         let snippetEl = el;
         let effectiveClass = fullClass;
@@ -1105,29 +1105,29 @@ html.is-component-showcase-page {
 
         effectiveClass = (effectiveClass || '').trim().replace(/\s+/g, ' ');
 
-        // Chuẩn hóa href="#" thành href="" trên preview DOM
+        // Turn href="#" into href="" in the preview DOM
         if (snippetEl.tagName === 'A' && snippetEl.getAttribute('href') === '#') {
             snippetEl.setAttribute('href', '');
         }
         snippetEl.querySelectorAll('a[href="#"]').forEach(a => a.setAttribute('href', ''));
 
         const card = document.createElement('div');
-        // Gán class phân biệt khối full width (Hình 1) và inline-block (Hình 2)
+        // Full-width or inline-block card
         card.className = `cs-card ${isInline ? 'cs-card--inline-block' : 'cs-card--full'}`;
         card.setAttribute('data-search', `${title} ${effectiveClass}`.toLowerCase());
 
-        // Chuẩn hóa: thay thế mọi href="#" thành href="" và format thụt lề chuẩn
+        // Normalise: href="#" becomes href="" and indentation is cleaned up
         let cleanHtml = snippetEl.outerHTML;
         cleanHtml = cleanHtml.replace(/\bhref=["']#["']/gi, 'href=""');
         cleanHtml = normalizeIndentation(cleanHtml);
 
-        // Escape HTML cho code block
+        // Escape HTML for the code block
         const escaped = cleanHtml
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;');
 
-        // Tách các token class thành các badge tương tác riêng biệt
+        // One interactive badge per class token
         const classTokens = effectiveClass.split(/\s+/).filter(Boolean);
         const badgesHtml = classTokens.map(c => {
             const cleanC = c.replace(/^\./, '');
@@ -1158,12 +1158,12 @@ html.is-component-showcase-page {
         return card;
     }
 
-    // Universal Component Extractor: bóc tách đệ quy mọi phần tử c-* hoặc l-*
+    // Universal component extractor: walks every c-* or l-* element recursively
     function extractComponentItems(container, inheritedInline = false) {
         const items = [];
         const seenElements = new Set();
 
-        // Trích xuất comment chú thích ngay phía trước phần tử (nếu có)
+        // Read the comment right before the element (if any)
         function getPrecedingComment(node) {
             if (!node) return null;
             let prev = node.previousSibling;
@@ -1174,7 +1174,7 @@ html.is-component-showcase-page {
                     if (text && !text.startsWith('[') && !text.startsWith('vite') && !text.startsWith('webpack')) {
                         return text;
                     }
-                } else if (prev.nodeType === 1) { // Gặp thẻ element khác thì dừng
+                } else if (prev.nodeType === 1) { // Stop at the previous element
                     break;
                 }
                 prev = prev.previousSibling;
@@ -1188,7 +1188,7 @@ html.is-component-showcase-page {
             const classStr = typeof node.className === 'string' ? node.className : '';
             let wrapper = currentWrapper;
 
-            // Kiểm tra nếu node là component wrapper (p-component__item, etc.)
+            // Component wrapper (p-component__item, etc.)
             if (classStr.includes('p-component__')) {
                 wrapper = node;
                 Array.from(node.children).forEach(child => processNode(child, wrapper));
@@ -1201,7 +1201,7 @@ html.is-component-showcase-page {
                 return;
             }
 
-            // Nếu phần tử được bọc trong l-container đơn lẻ, lấy phần tử component bên trong
+            // A single child inside l-container: use the inner component
             let snippetTarget = node;
             if (node.classList && node.classList.contains('l-container') && node.children.length === 1) {
                 snippetTarget = node.firstElementChild;
@@ -1214,7 +1214,7 @@ html.is-component-showcase-page {
                 if (!seenElements.has(snippetTarget)) {
                     seenElements.add(snippetTarget);
 
-                    // Trích xuất chú thích từ comment code (nếu không có sẽ fallback về null)
+                    // Title from the code comment (null when there is none)
                     let commentTitle = getPrecedingComment(snippetTarget) || getPrecedingComment(node);
                     if (!commentTitle && node.parentElement && node.parentElement !== container) {
                         commentTitle = getPrecedingComment(node.parentElement);
@@ -1241,13 +1241,13 @@ html.is-component-showcase-page {
                 return;
             }
 
-            // Nếu node này không khớp trực tiếp, kiểm tra các con của nó
+            // No match on this node: check its children
             Array.from(node.children).forEach(child => processNode(child, wrapper));
         }
 
         Array.from(container.children).forEach(child => processNode(child, null));
 
-        // Fallback: nếu không tìm thấy khớp nào, lấy phần tử con đầu tiên
+        // Fallback: nothing matched, use the first child
         if (items.length === 0 && container.firstElementChild) {
             const el = container.firstElementChild;
             const inner = el.querySelector('[class*="c-"], [class*="l-"]') || el;
@@ -1275,7 +1275,7 @@ html.is-component-showcase-page {
         return items;
     }
 
-    // Biến đổi nội dung thô thành các Cards hiển thị chuyên nghiệp
+    // Turn the raw markup into cards
     function transformSections() {
         const sections = document.querySelectorAll('.cs-section');
         let totalItems = 0;
@@ -1327,7 +1327,7 @@ html.is-component-showcase-page {
                 }
 
                 const fullCls = (item.fullClass || item.tagClass || '').trim();
-                // Ưu tiên lấy chú thích từ comment code; nếu không có thì lấy tên đặt của component đó để hiển thị
+                // Prefer the code comment as the title; otherwise derive it from the class name
                 const name = item.commentTitle || formatComponentTitle(fullCls);
                 const card = buildCard(item.domElement, name, fullCls, isInline);
                 currentGroup.appendChild(card);
@@ -1341,7 +1341,7 @@ html.is-component-showcase-page {
                 cardsContainer.appendChild(emptyNotice);
             }
 
-            // Loại bỏ container thô và thêm header + content
+            // Replace the raw container with the header and cards
             raw.remove();
             sec.appendChild(header);
             sec.appendChild(cardsContainer);
@@ -1349,7 +1349,7 @@ html.is-component-showcase-page {
 
     }
 
-    // Thực thi bóc tách và render Card
+    // Extract and render the cards
     transformSections();
 
     // Live Search
@@ -1370,7 +1370,7 @@ html.is-component-showcase-page {
                 }
             });
 
-            // Ẩn nhóm cards trống khi filter
+            // Hide empty card groups while filtering
             document.querySelectorAll('.cs-cards-group').forEach(group => {
                 const visibleInGroup = group.querySelectorAll('.cs-card:not([style*="display: none"])');
                 group.style.display = (visibleInGroup.length === 0 && val !== '') ? 'none' : '';
@@ -1381,7 +1381,7 @@ html.is-component-showcase-page {
                 sec.style.display = (visible.length === 0 && val !== '') ? 'none' : '';
             });
 
-            // Đồng bộ ẩn/hiện mục trên sidebar tương ứng khi tìm kiếm
+            // Keep the sidebar entries in step with the search
             navLinks.forEach(link => {
                 const text = link.textContent.toLowerCase();
                 const hash = link.getAttribute('href');
@@ -1398,14 +1398,14 @@ html.is-component-showcase-page {
 
 
     // =========================================================================
-    // SMOOTH ANCHOR SCROLL & SCROLLSPY (KHÔNG BỊ KHỰNG / GIẬT LAG)
+    // SMOOTH ANCHOR SCROLL & SCROLLSPY (NO JANK)
     // =========================================================================
     const navLinks = document.querySelectorAll('.cs-nav__link');
     const sections = document.querySelectorAll('.cs-section');
     let isClickScrolling = false;
     let scrollTimeout = null;
 
-    // Chặn triệt để jQuery của theme (common.js) ở Capture Phase để cuộn mượt 60fps
+    // Handle clicks in the capture phase, before the theme's jQuery (common.js), for smooth scrolling
     navLinks.forEach(link => {
         link.addEventListener('click', function(e) {
             const hash = this.getAttribute('href');
@@ -1418,32 +1418,32 @@ html.is-component-showcase-page {
             e.stopPropagation();
             if (e.stopImmediatePropagation) e.stopImmediatePropagation();
 
-            // Active ngay lập tức trên sidebar
+            // Activate the sidebar entry immediately
             navLinks.forEach(l => l.classList.remove('is-active'));
             this.classList.add('is-active');
 
-            // Khóa ScrollSpy tạm thời trong lúc đang cuộn để tránh giật class
+            // Pause the scrollspy while scrolling so the active class does not flicker
             isClickScrolling = true;
             if (scrollTimeout) clearTimeout(scrollTimeout);
             scrollTimeout = setTimeout(() => {
                 isClickScrolling = false;
             }, 750);
 
-            // Cuộn mượt bằng native compositor
+            // Native smooth scrolling
             const targetTop = target.getBoundingClientRect().top + window.pageYOffset - 20;
             window.scrollTo({
                 top: Math.max(0, targetTop),
                 behavior: 'smooth'
             });
 
-            // Cập nhật hash trên URL mượt mà
+            // Update the URL hash
             if (history.pushState) {
                 history.pushState(null, null, hash);
             }
-        }, true); // useCapture = true: chạy trước jQuery common.js
+        }, true); // useCapture = true: runs before jQuery common.js
     });
 
-    // ScrollSpy tối ưu hiệu năng bằng requestAnimationFrame (không gây Forced Reflow)
+    // Scrollspy with requestAnimationFrame (no forced reflow)
     let ticking = false;
     window.addEventListener('scroll', () => {
         if (isClickScrolling) return;

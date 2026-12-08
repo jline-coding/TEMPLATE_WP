@@ -1,79 +1,44 @@
 @use "sass:math";
 @use "./global" as *;
 
-// Mixin xử lý viền (Hỗ trợ 4 cạnh độc lập và kế thừa All)
-@mixin map-border-vars($prefix) {
-    border-top-width: var(--#{$prefix}-border-top-width, var(--#{$prefix}-border-width));
-    border-top-color: var(--#{$prefix}-border-top-color, var(--#{$prefix}-border-color));
-    border-top-style: var(--#{$prefix}-border-top-style, var(--#{$prefix}-border-style));
-    
-    border-right-width: var(--#{$prefix}-border-right-width, var(--#{$prefix}-border-width));
-    border-right-color: var(--#{$prefix}-border-right-color, var(--#{$prefix}-border-color));
-    border-right-style: var(--#{$prefix}-border-right-style, var(--#{$prefix}-border-style));
-    
-    border-bottom-width: var(--#{$prefix}-border-bottom-width, var(--#{$prefix}-border-width));
-    border-bottom-color: var(--#{$prefix}-border-bottom-color, var(--#{$prefix}-border-color));
-    border-bottom-style: var(--#{$prefix}-border-bottom-style, var(--#{$prefix}-border-style));
-    
-    border-left-width: var(--#{$prefix}-border-left-width, var(--#{$prefix}-border-width));
-    border-left-color: var(--#{$prefix}-border-left-color, var(--#{$prefix}-border-color));
-    border-left-style: var(--#{$prefix}-border-left-style, var(--#{$prefix}-border-style));
-}
+/* ==========================================================================
+   Editor canvas width (the selector only exists inside the block editor)
+   ========================================================================== */
+.editor-styles-wrapper {
+    padding: 0 rem(40);
 
-// Mixin xử lý màu sắc, typography và padding
-@mixin map-text-vars($prefix) {
-    background-color: var(--#{$prefix}-bg);
-    color: var(--#{$prefix}-color);
-    font-size: var(--#{$prefix}-font-size);
-    line-height: var(--#{$prefix}-line-height);
-    font-family: var(--#{$prefix}-font-family);
-    font-weight: var(--#{$prefix}-font-weight);
-    
-    padding-top: var(--#{$prefix}-padding-top);
-    padding-right: var(--#{$prefix}-padding-right);
-    padding-bottom: var(--#{$prefix}-padding-bottom);
-    padding-left: var(--#{$prefix}-padding-left);
-}
-
-.editor-styles-wrapper{
-    padding: 0 40px;
-    .editor-visual-editor__post-title-wrapper, .block-editor-block-list__layout{
-        max-width: 1200px;
+    .editor-visual-editor__post-title-wrapper,
+    .block-editor-block-list__layout {
+        max-width: rem(1200);
         margin: 0 auto;
     }
 }
 
-
 /* ==========================================================================
-   BLOCK EDITOR: TABLE (.wp-block-table)
-   Được tối ưu hóa bằng Mixin để ánh xạ từ blockeditor-variations.js
-========================================================================== */
-
+   Tables: core/table and original/table share the outer spacing
+   ========================================================================== */
 .wp-block-table {
-    margin: 0 0 30px 0;
+    margin: 0 0 rem(30);
 
     @include mq(md) {
-        margin: 0 0 40px 0;
+        margin-bottom: rem(40);
+    }
+}
+
+/* ==========================================================================
+   Flexible table block (original/table)
+   Base look only; per-cell colours, fonts and borders are inline styles set in the editor.
+   ========================================================================== */
+.wp-block-original-table {
+    overflow-x: auto;
+
+    &__table {
+        width: 100%;
+        border-collapse: collapse;
     }
 
-    table {
-        th {
-            @include map-text-vars('th');
-            @include map-border-vars('th');
-        }
-
-        td {
-            @include map-text-vars('td');
-            @include map-border-vars('td');
-        }
-    }
-
-    // THEAD và TFOOT: Chỉ ánh xạ cấu hình viền trực tiếp vào thẻ wrapper
-    thead {
-        @include map-border-vars('thead');
-    }
-
-    tfoot {
-        @include map-border-vars('tfoot');
+    &__cell {
+        padding: 0.5em;
+        border: 1px solid;
     }
 }

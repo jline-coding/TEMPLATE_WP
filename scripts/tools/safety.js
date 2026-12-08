@@ -4,9 +4,9 @@
  * or Critical Source Directories during build/clean tasks.
  */
 
-import { resolve, normalize, relative, isAbsolute, parse, dirname } from 'path';
+import { resolve, normalize, relative, isAbsolute, parse, dirname, sep } from 'path';
 import { fileURLToPath } from 'url';
-import { rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'fs';
+import { rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from 'fs';
 import { rm } from 'fs/promises';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -89,7 +89,7 @@ export function assertSafeOutputDir(targetDir, rootDir = PROJECT_ROOT) {
   return true;
 }
 
-import { randomBytes } from 'crypto';
+import { randomBytes, timingSafeEqual } from 'crypto';
 
 let devSessionToken = null;
 
@@ -137,10 +137,16 @@ export function resetDevSessionToken() {
  * Verifies that a client-provided token matches the current dev session token,
  * or matches the token currently rendered in the public Workbench showroom HTML.
  */
+function sameToken(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
 export function isValidDevToken(token) {
   if (!token || typeof token !== 'string') return false;
   const currentToken = getDevSessionToken();
-  if (token === currentToken) return true;
+  if (sameToken(token, currentToken)) return true;
 
   // Fallback: Also accept token embedded in generated public/__workbench/index.html
   try {
@@ -148,7 +154,7 @@ export function isValidDevToken(token) {
     if (existsSync(wbHtmlPath)) {
       const html = readFileSync(wbHtmlPath, 'utf8');
       const match = html.match(/<meta\s+name=["']workbench-token["']\s+content=["']([^"']+)["']/i);
-      if (match && match[1] && match[1] === token) {
+      if (match && match[1] && sameToken(match[1], token)) {
         return true;
       }
     }
@@ -174,6 +180,24 @@ export function isValidComponentName(name) {
  * @param {string} allowedRootDir - The allowed parent directory root
  * @returns {boolean} true if targetPath is strictly inside allowedRootDir
  */
+/**
+ * Resolves a URL path to an existing file strictly inside rootDir.
+ * Returns null for traversal, absolute or encoded escapes, null bytes and missing files.
+ * @param {string} rootDir - Folder the dev server may serve from
+ * @param {string} urlPath - Raw (possibly URL-encoded) path below rootDir
+ * @returns {string|null} Absolute file path, or null when the request is refused
+ */
+export function fileInside(rootDir, urlPath) {
+  let decoded;
+  try { decoded = decodeURIComponent(urlPath); } catch { return null; }
+  if (!decoded || decoded.includes('\0') || isAbsolute(decoded) || /^[\\/]|^[a-zA-Z]:/.test(decoded)) return null;
+  const root = resolve(rootDir);
+  const target = resolve(root, decoded);
+  const rel = relative(root, target);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return null;
+  return existsSync(target) && statSync(target).isFile() ? target : null;
+}
+
 export function isPathInside(targetPath, allowedRootDir) {
   if (!targetPath || typeof targetPath !== 'string' || !allowedRootDir || typeof allowedRootDir !== 'string') {
     return false;
@@ -213,13 +237,13 @@ export function isPathInside(targetPath, allowedRootDir) {
  */
 export function resolveSafePath(allowedRootDir, requestedPath, label = 'Path') {
   if (!allowedRootDir || typeof allowedRootDir !== 'string' || !allowedRootDir.trim()) {
-    throw new Error(`[SECURITY P0] Thư mục gốc cho "${label}" không được để trống`);
+    throw new Error(`[SECURITY P0] Root directory for "${label}" must not be empty`);
   }
   if (!requestedPath || typeof requestedPath !== 'string' || !requestedPath.trim()) {
-    throw new Error(`[SECURITY P0] Đường dẫn "${label}" không được để trống`);
+    throw new Error(`[SECURITY P0] Path "${label}" must not be empty`);
   }
   if (requestedPath.includes('\0')) {
-    throw new Error(`[SECURITY P0] Phát hiện Poison Null Byte trong "${label}"`);
+    throw new Error(`[SECURITY P0] Poison null byte detected in "${label}"`);
   }
 
   const normRoot = normalize(resolve(allowedRootDir));
@@ -230,16 +254,16 @@ export function resolveSafePath(allowedRootDir, requestedPath, label = 'Path') {
   const targetComp = isWindows ? normTarget.toLowerCase() : normTarget;
 
   if (targetComp === rootComp) {
-    throw new Error(`[SECURITY P0] Path Traversal bị chặn: "${label}" không được trùng với thư mục gốc: "${normTarget}"`);
+    throw new Error(`[SECURITY P0] Path traversal blocked: "${label}" must not equal the root directory: "${normTarget}"`);
   }
 
   const rel = relative(normRoot, normTarget);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
     throw new Error(
-      `[SECURITY P0] Path Traversal bị chặn: "${label}" nằm ngoài phạm vi thư mục cho phép!\n` +
-      `  Thư mục cho phép: ${normRoot}\n` +
-      `  Đường dẫn yêu cầu: ${requestedPath}\n` +
-      `  Đường dẫn resolve: ${normTarget}\n` +
+      `[SECURITY P0] Path traversal blocked: "${label}" is outside the allowed directory!\n` +
+      `  Allowed directory: ${normRoot}\n` +
+      `  Requested path: ${requestedPath}\n` +
+      `  Resolved path: ${normTarget}\n` +
       `  Relative: ${rel}`
     );
   }

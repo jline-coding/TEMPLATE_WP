@@ -1,0 +1,28 @@
+# Line endings for files that the Linux server executes or parses.
+# CRLF in these files breaks CGI scripts (500 errors) and Apache config.
+# Other files keep the line endings Git already uses, so existing repositories see no churn.
+*.cgi text eol=lf
+*.pl text eol=lf
+*.pm text eol=lf
+*.sh text eol=lf
+.htaccess text eol=lf
+.htpasswd text eol=lf
+
+# Binary assets: never converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.avif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.eot binary
+*.mp4 binary
+*.webm binary
+*.mp3 binary
+*.pdf binary
+*.zip binary

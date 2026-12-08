@@ -1,120 +1,176 @@
 <?php
-///////////////////////////////////
-// part block theme
-/////////////////////////////////
+/**
+ * Block editor integration: editor script, custom table block, editor styles,
+ * block category and block styles.
+ */
 
-function written_enqueue_block_variations() {
-    $script_path = get_theme_file_path( '/assets/js/blockeditor-variations.js' );
-    if ( ! file_exists( $script_path ) ) return;
-
-    wp_enqueue_script(
-        'written-enqueue-block-variations',
-        get_theme_file_uri( '/assets/js/blockeditor-variations.js' ),
-        array( 'wp-rich-text','wp-blocks', 'wp-dom-ready', 'wp-element', 'wp-block-editor', 'wp-components', 'wp-i18n', 'wp-primitives', 'lodash' ),
-        filemtime( $script_path ), // Automatically clear cache when file changes
-        true // Load in footer (Optimize performance)
-    );
-    
-    // Language for JS based on current Admin config
-    $locale = get_user_locale();
-    if ( strpos( $locale, 'ja' ) === 0 ) {
-        $i18n = array(
-            'Default' => 'デフォルト', 'Text Color' => 'テキストカラー', 'Background Color' => '背景色', 'Font Family' => 'フォントファミリー',
-            'Font Weight' => 'フォントウェイト', 'Font Size (px)' => 'フォントサイズ（px）', 'Padding Mode' => '内側余白の設定方法',
-            'All (4 sides equal)' => '全体（4辺同じ）', 'Vertical / Horizontal' => '上下 / 左右', 'Individual (4 sides)' => '個別（4辺別々）', 'Padding (All px)' => '内側余白（全体・px）',
-            'Top / Bottom' => '上下（Top / Bottom）', 'Left / Right' => '左右（Left / Right）', 'Line Height' => '行間（line-height）',
-            'Enable Border' => '枠線を表示する', 'Border Color' => '枠線カラー', 'Border Width (px)' => '枠線の太さ（px）',
-            'Border Settings Mode' => '枠線の設定モード', 'Border' => '枠線', 'Top Border' => '上枠線', 'Right Border' => '右枠線', 'Bottom Border' => '下枠線', 'Left Border' => '左枠線',
-            'Color' => 'カラー', 'Width (px)' => '太さ (px)',
-            'Column Width Settings' => '列幅設定', 'Clear' => 'クリア',
-            'TH Style Settings' => 'TH スタイル設定', 'TD Style Settings' => 'TD スタイル設定',
-            'THEAD Style Settings' => 'THEAD スタイル設定', 'TFOOT Style Settings' => 'TFOOT スタイル設定'
-        );
-    } elseif ( strpos( $locale, 'vi' ) === 0 ) {
-        $i18n = array(
-            'Default' => 'Mặc định', 'Text Color' => 'Màu chữ', 'Background Color' => 'Màu nền', 'Font Family' => 'Phông chữ',
-            'Font Weight' => 'Độ dày chữ', 'Font Size (px)' => 'Cỡ chữ (px)', 'Padding Mode' => 'Cách căn lề trong (Padding)',
-            'All (4 sides equal)' => 'Đều 4 cạnh', 'Vertical / Horizontal' => 'Trục Dọc / Ngang', 'Individual (4 sides)' => 'Chỉnh từng cạnh', 'Padding (All px)' => 'Độ rộng lề (px)',
-            'Top / Bottom' => 'Trên / Dưới', 'Left / Right' => 'Trái / Phải', 'Line Height' => 'Khoảng cách dòng',
-            'Enable Border' => 'Hiển thị viền', 'Border Color' => 'Màu viền', 'Border Width (px)' => 'Độ dày viền (px)',
-            'Border Settings Mode' => 'Kiểu hiển thị viền', 'Border' => 'Viền', 'Top Border' => 'Viền trên', 'Right Border' => 'Viền phải', 'Bottom Border' => 'Viền dưới', 'Left Border' => 'Viền trái',
-            'Color' => 'Màu', 'Width (px)' => 'Độ dày (px)',
-            'Column Width Settings' => 'Độ rộng các cột', 'Clear' => 'Khôi phục',
-            'TH Style Settings' => 'Tùy chỉnh ô Tiêu đề (TH)', 'TD Style Settings' => 'Tùy chỉnh ô Nội dung (TD)',
-            'THEAD Style Settings' => 'Tùy chỉnh Đầu bảng (THEAD)', 'TFOOT Style Settings' => 'Tùy chỉnh Cuối bảng (TFOOT)'
-        );
-    } else {
-        $i18n = array(); // Default is already English in JS
-    }
-
-    wp_localize_script(
-        'written-enqueue-block-variations',
-        'themeData',
-        array(
-            'templateUrl' => get_theme_file_uri(),
-            'i18n' => $i18n
-        )
-    );
+/**
+ * Return the label for the current admin language (Japanese or English).
+ */
+function theme_editor_label( $en, $ja ) {
+	$locale = get_user_locale();
+	if ( 0 === strpos( $locale, 'ja' ) ) {
+		return $ja;
+	}
+	return $en;
 }
-add_action( 'enqueue_block_editor_assets', 'written_enqueue_block_variations' );
 
-add_action( 'after_setup_theme', function () {
-    add_theme_support( 'editor-styles' );
-    $editor_css = get_theme_file_path( '/assets/css/blockeditor.css' );
-    if ( file_exists( $editor_css ) ) {
-        add_editor_style( 'assets/css/blockeditor.css' );
-    }
-});
+/**
+ * Translations for the editor script, keyed by the English source strings used in
+ * assets/js/blockeditor-variations.js. Keep the list in step with the script.
+ */
+function theme_block_editor_strings() {
+	$locale = get_user_locale();
 
-// Load block styles on Front-end
-add_action( 'wp_enqueue_scripts', function () {
-    $css_path = get_theme_file_path( '/assets/css/blockeditor.css' );
-    if ( ! file_exists( $css_path ) ) return;
+	if ( 0 === strpos( $locale, 'ja' ) ) {
+		return array(
+			'A table needs at least one column.'                    => '表には少なくとも1列が必要です。',
+			'A table needs at least one row.'                       => '表には少なくとも1行が必要です。',
+			'Background color'                                      => '背景色',
+			'Border color'                                          => '枠線の色',
+			'Border style'                                          => '枠線の種類',
+			'Border width (px)'                                     => '枠線の太さ（px）',
+			'Bottom'                                                => '下',
+			'Cell selection'                                        => 'セルの選択',
+			'Cell style (%d)'                                       => 'セルのスタイル（%d）',
+			'Cell type'                                             => 'セルの種類',
+			'Center'                                                => '中央',
+			'Click a cell to select it. Ctrl/⌘ + click adds cells, Shift + click selects a range.' => 'セルをクリックして選択します。Ctrl/⌘ + クリックで追加、Shift + クリックで範囲選択できます。',
+			'Colors'                                                => '色',
+			'Dashed'                                                => '破線',
+			'Data (td)'                                             => 'データ（td）',
+			'Default'                                               => 'デフォルト',
+			'Delete column'                                         => '列を削除',
+			'Delete row'                                            => '行を削除',
+			'Dotted'                                                => '点線',
+			'Double'                                                => '二重線',
+			'Enter text…'                                           => 'テキストを入力…',
+			'Font family'                                           => 'フォント',
+			'Font weight'                                           => '文字の太さ',
+			'Header (th)'                                           => '見出し（th）',
+			'Insert column left'                                    => '左に列を挿入',
+			'Insert column right'                                   => '右に列を挿入',
+			'Insert row above'                                      => '上に行を挿入',
+			'Insert row below'                                      => '下に行を挿入',
+			'Justify'                                               => '両端揃え',
+			'Left'                                                  => '左',
+			'Line height'                                           => '行の高さ',
+			'Merge cells'                                           => 'セルを結合',
+			'Merge down'                                            => '下と結合',
+			'Merge right'                                           => '右と結合',
+			'Middle'                                                => '中央',
+			'None'                                                  => 'なし',
+			'Right'                                                 => '右',
+			'Row %1$d, column %2$d'                                 => '%1$d行目、%2$d列目',
+			'Select all'                                            => 'すべて選択',
+			'Select column'                                         => '列を選択',
+			'Select row'                                            => '行を選択',
+			'Selected cells must form a complete rectangle to merge.' => '結合するには、選択したセルが長方形になっている必要があります。',
+			'Selected cells: %d'                                    => '選択中のセル：%d',
+			'Solid'                                                 => '実線',
+			'Split cell'                                            => 'セルを分割',
+			'Text align'                                            => '横位置',
+			'Text color'                                            => '文字色',
+			'There is no cell to merge with.'                       => '結合できるセルがありません。',
+			'Top'                                                   => '上',
+			'Vertical align'                                        => '縦位置',
+		);
+	}
 
-    wp_enqueue_style(
-        'mytheme-block-style', // Rename handle for clarity
-        get_theme_file_uri( '/assets/css/blockeditor.css' ),
-        array( 'wp-block-library' ),
-        filemtime( $css_path ) // Automatically clear cache
-    );
-}, 20 );
+	return array(); // English source strings are used as they are.
+}
 
-// Register new Block Category
-add_filter( 'block_categories_all', function( $categories ) {
-    $locale = get_user_locale();
-    $title = ( strpos( $locale, 'ja' ) === 0 ) ? 'ブロックカスタム' : ( ( strpos( $locale, 'vi' ) === 0 ) ? 'Khối Tùy Chỉnh' : 'Custom Blocks' );
+/**
+ * Register the editor script and the original/table block (metadata in blocks/original-table/block.json).
+ */
+function theme_register_editor_blocks() {
+	$script_path = get_theme_file_path( 'assets/js/blockeditor-variations.js' );
+	$block_dir   = get_theme_file_path( 'blocks/original-table' );
+	if ( ! file_exists( $script_path ) || ! file_exists( $block_dir . '/block.json' ) ) {
+		return;
+	}
 
-    return array_merge(
-        [
-            [
-                'slug'  => 'my-category-custom',
-                'title' => $title,
-                'icon'  => 'screenoptions',
-            ],
-        ],
-        $categories
-    );
-} );
+	wp_register_script(
+		'theme-block-editor',
+		get_theme_file_uri( 'assets/js/blockeditor-variations.js' ),
+		array( 'wp-blocks', 'wp-block-editor', 'wp-components', 'wp-data', 'wp-element', 'wp-i18n', 'wp-notices' ),
+		(string) filemtime( $script_path ),
+		array( 'in_footer' => true )
+	);
+	wp_localize_script( 'theme-block-editor', 'themeBlockEditor', array( 'i18n' => theme_block_editor_strings() ) );
 
-// Register Block Styles (Custom classes)
-add_action('init', function () {
-    $locale = get_user_locale();
-    $dot_label = ( strpos( $locale, 'ja' ) === 0 ) ? 'ドット' : ( ( strpos( $locale, 'vi' ) === 0 ) ? 'Dấu chấm' : 'Dot' );
-    $style01_label = ( strpos( $locale, 'ja' ) === 0 ) ? 'スタイル 01' : ( ( strpos( $locale, 'vi' ) === 0 ) ? 'Kiểu 01' : 'Style 01' );
+	register_block_type(
+		$block_dir,
+		array( 'title' => theme_editor_label( 'Flexible Table', '表（セル結合対応）' ) )
+	);
+}
+add_action( 'init', 'theme_register_editor_blocks' );
 
-    register_block_style(
-        'core/heading',
-        [
-            'name'  => 'dot',
-            'label' => $dot_label
-        ]
-    );
+// Editor styles: the same stylesheet styles the editor canvas and the front end.
+add_action(
+	'after_setup_theme',
+	function () {
+		add_theme_support( 'editor-styles' );
+		if ( file_exists( get_theme_file_path( 'assets/css/blockeditor.css' ) ) ) {
+			add_editor_style( 'assets/css/blockeditor.css' );
+		}
+	}
+);
 
-    register_block_style(
-        'core/button',
-        [ 
-            'name'  => 'style01',
-            'label' => $style01_label
-        ]
-    );
-});
+// Block styles on the front end.
+add_action(
+	'wp_enqueue_scripts',
+	function () {
+		$css_path = get_theme_file_path( 'assets/css/blockeditor.css' );
+		if ( ! file_exists( $css_path ) ) {
+			return;
+		}
+
+		wp_enqueue_style(
+			'mytheme-block-style',
+			get_theme_file_uri( 'assets/css/blockeditor.css' ),
+			array( 'wp-block-library' ),
+			(string) filemtime( $css_path )
+		);
+	},
+	20
+);
+
+// Block category for the theme's own blocks.
+add_filter(
+	'block_categories_all',
+	function ( $categories ) {
+		return array_merge(
+			array(
+				array(
+					'slug'  => 'my-category-custom',
+					'title' => theme_editor_label( 'Custom Blocks', 'ブロックカスタム' ),
+					'icon'  => 'screenoptions',
+				),
+			),
+			$categories
+		);
+	}
+);
+
+// Block styles (extra classes selectable in the editor).
+add_action(
+	'init',
+	function () {
+		register_block_style(
+			'core/heading',
+			array(
+				'name'  => 'dot',
+				'label' => theme_editor_label( 'Dot', 'ドット' ),
+			)
+		);
+
+		register_block_style(
+			'core/button',
+			array(
+				'name'  => 'style01',
+				'label' => theme_editor_label( 'Style 01', 'スタイル 01' ),
+			)
+		);
+	}
+);

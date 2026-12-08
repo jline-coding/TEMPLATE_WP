@@ -17,7 +17,9 @@
     "save": "node scripts/save.js",
     "export": "node scripts/export-selection.js",
     "restore:src": "node scripts/tools/restore-src.js",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:template": "node --test tests/environment.test.mjs tests/workbench.test.mjs tests/template-regressions.test.mjs tests/block-editor.test.mjs",
+    "test:project": "node --test tests/environment.test.mjs tests/project-*.test.mjs"
   },
   "keywords": [
     "wordpress",

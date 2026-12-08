@@ -11,6 +11,9 @@ import AdmZip from 'adm-zip';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const php = process.env.PHP_BINARY || 'php';
 const hasPhp = spawnSync(php, ['-n', '-v'], { encoding: 'utf8' }).status === 0;
+const dropboxSource = path.join(root, 'src/contact/mailformpro/dropbox.php');
+const dropboxSkip = !fs.existsSync(dropboxSource) ? 'Mailformpro is not used in this project'
+  : !hasPhp ? 'PHP CLI is not available (set PHP_BINARY to run this test)' : false;
 sharp.cache(false); // Release image handles before watch tests overwrite files on Windows.
 
 function fixture(t) {
@@ -91,12 +94,12 @@ test('link preserves real directories and files, and safely creates/replaces lin
   assert.equal(f.run('link.js', args).status, 1);
 });
 
-test('Dropbox accepts generated keys and rejects traversal, arrays and symlink escapes', { skip: !hasPhp }, (t) => {
+test('Dropbox accepts generated keys and rejects traversal, arrays and symlink escapes', { skip: dropboxSkip }, (t) => {
   const f = fixture(t);
   const endpointDir = path.join(f.dir, 'a/b/c/mailformpro');
   const tempDir = path.join(endpointDir, 'data/temp');
   fs.mkdirSync(tempDir, { recursive: true });
-  fs.copyFileSync(path.join(root, 'src/contact/mailformpro/dropbox.php'), path.join(endpointDir, 'dropbox.php'));
+  fs.copyFileSync(dropboxSource, path.join(endpointDir, 'dropbox.php'));
   fs.writeFileSync(path.join(f.dir, 'outside.php'), "<?php echo 'OUTSIDE_EXECUTED'; exit;");
   const driver = path.join(endpointDir, 'driver.php');
   fs.writeFileSync(driver, "<?php $_GET=json_decode($argv[1],true); register_shutdown_function(function(){echo '\\nSTATUS='.http_response_code(); if(isset($GLOBALS['uploads'])) echo '\\nUPLOADS='.json_encode($GLOBALS['uploads']);}); include __DIR__.'/dropbox.php';");

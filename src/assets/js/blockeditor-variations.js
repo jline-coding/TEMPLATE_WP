@@ -1,576 +1,632 @@
+/**
+ * Block editor extensions for the theme.
+ *
+ * original/table: a table block with merged cells, multi-cell selection and per-cell styles.
+ * Block metadata (attributes, supports, category) lives in blocks/original-table/block.json and
+ * is registered in PHP; this file adds the editor UI, save output, transforms and the
+ * deprecation that keeps tables saved by the first version of the block valid.
+ *
+ * Table model: `rows[].cells[]` with rowspan/colspan, as stored in the block attributes.
+ * Every operation expands the rows into a rectangular grid where each slot points to the
+ * cell covering it, edits the grid, and writes it back. Spans are always recomputed from the
+ * grid, so inserting or deleting rows and columns never leaves a broken table.
+ */
 (function (wp) {
+    'use strict';
 
-    const wp_i18n = wp.i18n;
-    
-    // Custom i18n translation based on PHP wp_localize_script (No .mo file required)
-    const customI18n = window.themeData?.i18n || {};
-    const __ = (text, domain) => {
-        return customI18n[text] || wp_i18n.__(text, domain);
-    };
+    if (!wp || !wp.blocks || !wp.blockEditor) return;
 
-    /**
-     * =========================================================================
-     * CUSTOM BLOCK: original/table (Advanced like Flexible Table)
-     * Grid Math system for automatic Cell Merge / Split calculations
-     * Supports Multi-Select for bulk styling
-     * =========================================================================
-     */
-    const { useState, Fragment, createElement: el } = wp.element;
-    const { TextControl, PanelBody, Button, ButtonGroup, ToolbarGroup, ToolbarButton, BaseControl, ColorPalette, SelectControl, RangeControl } = wp.components;
-    const { RichText, InspectorControls, BlockControls } = wp.blockEditor;
+    const { registerBlockType, createBlock } = wp.blocks;
+    const { createElement: el, Fragment, useState, useRef } = wp.element;
+    const { useBlockProps, RichText, InspectorControls, BlockControls, PanelColorSettings, FontSizePicker } = wp.blockEditor;
+    const { PanelBody, Button, ToolbarGroup, ToolbarButton, SelectControl, RangeControl, TextControl } = wp.components;
+    const { __: wpTranslate, sprintf } = wp.i18n;
 
-    const FONT_FAMILIES = [
-        { label: __('Mặc định', 'mytheme'), value: '' },
-        { label: 'Noto Sans JP', value: '"Noto Sans JP", sans-serif' },
-        { label: 'Fira Sans Condensed', value: '"Fira Sans Condensed", sans-serif' },
-        { label: 'Fira Sans', value: '"Fira Sans", sans-serif' },
-        { label: 'Shippori Mincho', value: '"Shippori Mincho", serif' },
-        { label: 'Ubuntu', value: '"Ubuntu", sans-serif' },
-    ];
+    // Translations come from PHP (themeBlockEditor.i18n) so no .mo/.json files are needed.
+    const STRINGS = (window.themeBlockEditor && window.themeBlockEditor.i18n) || {};
+    const __ = (text) => STRINGS[text] || wpTranslate(text, 'mytheme');
 
-    const FONT_WEIGHTS = [
-        { label: __('Mặc định', 'mytheme'), value: '' },
-        ...[100,200,300,400,500,600,700,800,900].map(v => ({ label: String(v), value: String(v) }))
-    ];
+    const BLOCK_NAME = 'original/table';
+    const CLASS_TABLE = 'wp-block-original-table__table';
+    const CLASS_CELL = 'wp-block-original-table__cell';
+    const STYLE_KEYS = ['color', 'backgroundColor', 'textAlign', 'verticalAlign', 'fontFamily', 'fontWeight', 'fontSize', 'lineHeight'];
+    const BORDER_KEYS = ['borderWidth', 'borderStyle', 'borderColor'];
+    const SELECTED_CELL_STYLE = { boxShadow: 'inset 0 0 0 2px var(--wp-admin-theme-color, #3858e9)' };
+    const CONTROL_PROPS = { __next40pxDefaultSize: true, __nextHasNoMarginBottom: true };
 
-    wp.blocks.registerBlockType('original/table', {
-        title: __('Flexible Table (Original)', 'mytheme'),
-        icon: 'grid-view',
-        category: 'text',
+    // ================== GRID MATH ==================
+
+    const emptyCell = (tag) => ({ content: '', tag: tag === 'th' ? 'th' : 'td', style: {} });
+    const cellKey = (r, c) => r + ':' + c;
+
+    /** Expand stored rows into a rectangular grid of shared cell objects. */
+    function toGrid(rows) {
+        const source = Array.isArray(rows) && rows.length ? rows : [{ cells: [] }];
+        const grid = source.map(() => []);
+        source.forEach((row, r) => {
+            let col = 0;
+            ((row && row.cells) || []).forEach((stored) => {
+                while (grid[r][col]) col++;
+                const cell = {
+                    content: typeof stored.content === 'string' ? stored.content : String(stored.content || ''),
+                    tag: stored.tag === 'th' ? 'th' : 'td',
+                    style: Object.assign({}, stored.style || {}),
+                };
+                const rowspan = Math.min(Math.max(1, parseInt(stored.rowspan, 10) || 1), source.length - r);
+                const colspan = Math.max(1, parseInt(stored.colspan, 10) || 1);
+                for (let i = 0; i < rowspan; i++) {
+                    for (let j = 0; j < colspan; j++) {
+                        if (!grid[r + i][col + j]) grid[r + i][col + j] = cell;
+                    }
+                }
+                col += colspan;
+            });
+        });
+        const width = Math.max(1, ...grid.map((row) => row.length));
+        grid.forEach((row) => {
+            for (let c = 0; c < width; c++) {
+                if (!row[c]) row[c] = emptyCell();
+            }
+        });
+        return grid;
+    }
+
+    /** List every cell once, at its top-left slot, with its spans. Row-major order. */
+    function listCells(grid) {
+        const entries = [];
+        grid.forEach((row, r) => {
+            row.forEach((cell, c) => {
+                if ((r > 0 && grid[r - 1][c] === cell) || (c > 0 && row[c - 1] === cell)) return;
+                let cs = 1;
+                while (row[c + cs] === cell) cs++;
+                let rs = 1;
+                while (grid[r + rs] && grid[r + rs][c] === cell) rs++;
+                entries.push({ cell, r, c, rs, cs });
+            });
+        });
+        return entries;
+    }
+
+    /** Group listed cells by the row of their top-left slot. */
+    function cellsByRow(grid) {
+        const rows = grid.map(() => []);
+        listCells(grid).forEach((entry) => rows[entry.r].push(entry));
+        return rows;
+    }
+
+    /** Write a grid back to the stored rows format. */
+    function fromGrid(grid) {
+        return cellsByRow(grid).map((entries) => ({
+            cells: entries.map(({ cell, rs, cs }) => ({
+                content: cell.content,
+                tag: cell.tag,
+                rowspan: rs,
+                colspan: cs,
+                style: cell.style,
+            })),
+        }));
+    }
+
+    const boundsOf = (entries) => ({
+        top: Math.min(...entries.map((e) => e.r)),
+        bottom: Math.max(...entries.map((e) => e.r + e.rs - 1)),
+        left: Math.min(...entries.map((e) => e.c)),
+        right: Math.max(...entries.map((e) => e.c + e.cs - 1)),
+    });
+
+    const intersects = (e, b) => e.r <= b.bottom && e.r + e.rs - 1 >= b.top && e.c <= b.right && e.c + e.cs - 1 >= b.left;
+
+    /** Tag for a new cell placed between two neighbours (keeps header rows/columns as th). */
+    function neighbourTag(before, after) {
+        if (before && after) return before.tag === after.tag ? before.tag : 'td';
+        return (before || after || {}).tag || 'td';
+    }
+
+    function insertRow(grid, at) {
+        const width = grid[0].length;
+        const row = [];
+        for (let c = 0; c < width; c++) {
+            const above = grid[at - 1] && grid[at - 1][c];
+            const below = grid[at] && grid[at][c];
+            // A cell spanning across the insertion point grows instead of being cut.
+            row[c] = above && above === below ? above : emptyCell(neighbourTag(above, below));
+        }
+        grid.splice(at, 0, row);
+    }
+
+    function insertColumn(grid, at) {
+        grid.forEach((row) => {
+            const left = row[at - 1];
+            const right = row[at];
+            row.splice(at, 0, left && left === right ? left : emptyCell(neighbourTag(left, right)));
+        });
+    }
+
+    /** Merge the given cells into one. Returns the merged entry key, or an error message. */
+    function mergeEntries(grid, selected) {
+        const bounds = boundsOf(selected);
+        const covered = listCells(grid).filter((e) => intersects(e, bounds));
+        const inside = covered.every((e) => e.r >= bounds.top && e.r + e.rs - 1 <= bounds.bottom && e.c >= bounds.left && e.c + e.cs - 1 <= bounds.right);
+        if (!inside || covered.length !== selected.length) {
+            return { error: __('Selected cells must form a complete rectangle to merge.') };
+        }
+        const target = covered[0].cell;
+        target.content = covered.map((e) => e.cell.content).filter(Boolean).join('<br>');
+        for (let r = bounds.top; r <= bounds.bottom; r++) {
+            for (let c = bounds.left; c <= bounds.right; c++) grid[r][c] = target;
+        }
+        return { key: cellKey(bounds.top, bounds.left) };
+    }
+
+    function splitEntry(grid, entry) {
+        for (let i = 0; i < entry.rs; i++) {
+            for (let j = 0; j < entry.cs; j++) {
+                if (i || j) grid[entry.r + i][entry.c + j] = emptyCell(entry.cell.tag);
+            }
+        }
+    }
+
+    // ================== OUTPUT HELPERS ==================
+
+    /** Inline style for a cell: allowed keys only, borders as one shorthand. */
+    function cellStyle(style) {
+        const source = style || {};
+        const out = {};
+        STYLE_KEYS.forEach((key) => {
+            if (source[key] !== undefined && source[key] !== null && source[key] !== '') out[key] = source[key];
+        });
+        if (BORDER_KEYS.some((key) => source[key])) {
+            out.border = (source.borderWidth || '1px') + ' ' + (source.borderStyle || 'solid') + ' ' + (source.borderColor || 'currentColor');
+        }
+        return Object.keys(out).length ? out : undefined;
+    }
+
+    /** Header cells in the first row describe columns; in the first column they describe rows. */
+    function scopeOf(entry) {
+        if (entry.cell.tag !== 'th') return undefined;
+        if (entry.r === 0) return 'col';
+        if (entry.c === 0) return 'row';
+        return undefined;
+    }
+
+    function cellAttributes(entry, extraStyle) {
+        const style = cellStyle(entry.cell.style);
+        return {
+            key: entry.c,
+            className: CLASS_CELL,
+            rowSpan: entry.rs > 1 ? entry.rs : undefined,
+            colSpan: entry.cs > 1 ? entry.cs : undefined,
+            scope: scopeOf(entry),
+            style: extraStyle ? Object.assign({}, style, extraStyle) : style,
+        };
+    }
+
+    function notify(message) {
+        if (wp.data && wp.data.dispatch('core/notices')) {
+            wp.data.dispatch('core/notices').createNotice('warning', message, { type: 'snackbar', id: 'original-table-notice' });
+        }
+    }
+
+    /** Read a theme setting with the WordPress 6.5+ API and fall back to the older one. */
+    function useThemeSetting(path) {
+        if (typeof wp.blockEditor.useSettings === 'function') return wp.blockEditor.useSettings(path)[0];
+        return wp.blockEditor.useSetting ? wp.blockEditor.useSetting(path) : undefined;
+    }
+
+    /** Settings may arrive as a list or keyed by origin (custom / theme / default). */
+    function settingList(value) {
+        if (Array.isArray(value)) return value;
+        if (!value) return [];
+        return [].concat(value.custom || [], value.theme || [], value.default || []);
+    }
+
+    const toPx = (value) => (value === undefined || value === null || value === '' ? undefined : value + 'px');
+    const fromPx = (value) => (value ? parseInt(value, 10) : undefined);
+
+    // ================== EDIT ==================
+
+    function TableEdit(props) {
+        const { attributes, setAttributes, isSelected } = props;
+        const [selection, setSelection] = useState([]);
+        const pointerSelecting = useRef(false);
+        const blockProps = useBlockProps({ className: 'wp-block-table' });
+        const fontFamilies = settingList(useThemeSetting('typography.fontFamilies'));
+
+        const grid = toGrid(attributes.rows);
+        const rowsOfCells = cellsByRow(grid);
+        const entries = [].concat(...rowsOfCells);
+        const byKey = new Map(entries.map((e) => [cellKey(e.r, e.c), e]));
+        // Keys can go stale after undo or an external change; keep only cells that still exist.
+        const selected = isSelected ? selection.map((key) => byKey.get(key)).filter(Boolean) : [];
+        const single = selected.length === 1 ? selected[0] : null;
+
+        const commit = (nextSelection) => {
+            setAttributes({ rows: fromGrid(grid) });
+            if (nextSelection) setSelection(nextSelection);
+        };
+
+        const pickCell = (entry, event) => {
+            const key = cellKey(entry.r, entry.c);
+            if (event.shiftKey && selected.length) {
+                const bounds = boundsOf([selected[0], entry]);
+                const range = entries.filter((e) => intersects(e, bounds)).map((e) => cellKey(e.r, e.c));
+                setSelection([cellKey(selected[0].r, selected[0].c)].concat(range.filter((k) => k !== cellKey(selected[0].r, selected[0].c))));
+            } else if (event.ctrlKey || event.metaKey) {
+                const keys = selected.map((e) => cellKey(e.r, e.c));
+                setSelection(keys.includes(key) ? keys.filter((k) => k !== key) : keys.concat(key));
+            } else if (!(single && cellKey(single.r, single.c) === key)) {
+                setSelection([key]);
+            }
+        };
+
+        // ---------- Structure operations ----------
+        const addRow = (below) => {
+            if (!single) return;
+            insertRow(grid, below ? single.r + single.rs : single.r);
+            commit([]);
+        };
+
+        const addColumn = (right) => {
+            if (!single) return;
+            insertColumn(grid, right ? single.c + single.cs : single.c);
+            commit([]);
+        };
+
+        const deleteRows = () => {
+            if (!selected.length) return;
+            const { top, bottom } = boundsOf(selected);
+            if (bottom - top + 1 >= grid.length) return notify(__('A table needs at least one row.'));
+            grid.splice(top, bottom - top + 1);
+            commit([]);
+        };
+
+        const deleteColumns = () => {
+            if (!selected.length) return;
+            const { left, right } = boundsOf(selected);
+            if (right - left + 1 >= grid[0].length) return notify(__('A table needs at least one column.'));
+            grid.forEach((row) => row.splice(left, right - left + 1));
+            commit([]);
+        };
+
+        const mergeWithNeighbour = (direction) => {
+            if (!single) return;
+            const r = direction === 'down' ? single.r + single.rs : single.r;
+            const c = direction === 'right' ? single.c + single.cs : single.c;
+            const neighbour = grid[r] && grid[r][c] ? entries.find((e) => e.cell === grid[r][c]) : null;
+            if (!neighbour) return notify(__('There is no cell to merge with.'));
+            const result = mergeEntries(grid, [single, neighbour]);
+            if (result.error) return notify(result.error);
+            commit([result.key]);
+        };
+
+        const mergeSelected = () => {
+            if (selected.length < 2) return;
+            const result = mergeEntries(grid, selected);
+            if (result.error) return notify(result.error);
+            commit([result.key]);
+        };
+
+        const splitSelected = () => {
+            if (!single || (single.rs === 1 && single.cs === 1)) return;
+            splitEntry(grid, single);
+            commit([cellKey(single.r, single.c)]);
+        };
+
+        // ---------- Selection shortcuts ----------
+        const selectBand = (axis) => {
+            if (!single) return;
+            const bounds = axis === 'row'
+                ? { top: single.r, bottom: single.r + single.rs - 1, left: 0, right: grid[0].length - 1 }
+                : { top: 0, bottom: grid.length - 1, left: single.c, right: single.c + single.cs - 1 };
+            setSelection(entries.filter((e) => intersects(e, bounds)).map((e) => cellKey(e.r, e.c)));
+        };
+        const selectAll = () => setSelection(entries.map((e) => cellKey(e.r, e.c)));
+
+        // ---------- Cell content and style ----------
+        const updateContent = (entry, value) => {
+            entry.cell.content = typeof value === 'string' ? value : String(value);
+            commit();
+        };
+
+        const updateCells = (patch) => {
+            selected.forEach((entry) => {
+                Object.keys(patch).forEach((key) => {
+                    const value = patch[key];
+                    if (key === 'tag') {
+                        entry.cell.tag = value === 'th' ? 'th' : 'td';
+                        return;
+                    }
+                    const style = Object.assign({}, entry.cell.style);
+                    if (value === undefined || value === null || value === '') delete style[key];
+                    else style[key] = value;
+                    entry.cell.style = style;
+                });
+            });
+            commit();
+        };
+
+        // ---------- Toolbar ----------
+        const isMerged = !!single && (single.rs > 1 || single.cs > 1);
+        const toolbar = selected.length ? el(BlockControls, { group: 'other' },
+            el(ToolbarGroup, {},
+                single && el(ToolbarButton, { icon: 'table-row-before', label: __('Insert row above'), onClick: () => addRow(false) }),
+                single && el(ToolbarButton, { icon: 'table-row-after', label: __('Insert row below'), onClick: () => addRow(true) }),
+                single && el(ToolbarButton, { icon: 'table-col-before', label: __('Insert column left'), onClick: () => addColumn(false) }),
+                single && el(ToolbarButton, { icon: 'table-col-after', label: __('Insert column right'), onClick: () => addColumn(true) }),
+                el(ToolbarButton, { icon: 'table-row-delete', label: __('Delete row'), onClick: deleteRows }),
+                el(ToolbarButton, { icon: 'table-col-delete', label: __('Delete column'), onClick: deleteColumns })
+            ),
+            (selected.length > 1 || isMerged) && el(ToolbarGroup, {},
+                selected.length > 1 && el(ToolbarButton, { icon: 'editor-contract', label: __('Merge cells'), onClick: mergeSelected }),
+                isMerged && el(ToolbarButton, { icon: 'editor-expand', label: __('Split cell'), onClick: splitSelected })
+            )
+        ) : null;
+
+        // ---------- Inspector ----------
+        const first = selected[0] ? selected[0].cell : { tag: 'td', style: {} };
+        const active = first.style || {};
+        const buttonRow = { display: 'flex', flexWrap: 'wrap', gap: '8px' };
+        const controlStack = { display: 'grid', gap: '16px' };
+
+        const selectionPanel = el(PanelBody, { title: __('Cell selection'), initialOpen: true },
+            el('p', {}, selected.length
+                ? sprintf(__('Selected cells: %d'), selected.length)
+                : __('Click a cell to select it. Ctrl/⌘ + click adds cells, Shift + click selects a range.')),
+            selected.length > 0 && el('div', { style: buttonRow },
+                single && el(Button, { variant: 'secondary', size: 'compact', onClick: () => selectBand('row') }, __('Select row')),
+                single && el(Button, { variant: 'secondary', size: 'compact', onClick: () => selectBand('column') }, __('Select column')),
+                el(Button, { variant: 'secondary', size: 'compact', onClick: selectAll }, __('Select all')),
+                single && el(Button, { variant: 'secondary', size: 'compact', onClick: () => mergeWithNeighbour('right') }, __('Merge right')),
+                single && el(Button, { variant: 'secondary', size: 'compact', onClick: () => mergeWithNeighbour('down') }, __('Merge down')),
+                selected.length > 1 && el(Button, { variant: 'primary', size: 'compact', onClick: mergeSelected }, __('Merge cells')),
+                isMerged && el(Button, { variant: 'secondary', size: 'compact', isDestructive: true, onClick: splitSelected }, __('Split cell'))
+            )
+        );
+
+        const stylePanels = selected.length ? el(Fragment, {},
+            el(PanelBody, { title: sprintf(__('Cell style (%d)'), selected.length), initialOpen: true },
+                el('div', { style: controlStack },
+                    el(SelectControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Cell type'),
+                        value: first.tag,
+                        options: [
+                            { label: __('Data (td)'), value: 'td' },
+                            { label: __('Header (th)'), value: 'th' },
+                        ],
+                        onChange: (value) => updateCells({ tag: value }),
+                    })),
+                    el(SelectControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Text align'),
+                        value: active.textAlign || '',
+                        options: [
+                            { label: __('Default'), value: '' },
+                            { label: __('Left'), value: 'left' },
+                            { label: __('Center'), value: 'center' },
+                            { label: __('Right'), value: 'right' },
+                            { label: __('Justify'), value: 'justify' },
+                        ],
+                        onChange: (value) => updateCells({ textAlign: value }),
+                    })),
+                    el(SelectControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Vertical align'),
+                        value: active.verticalAlign || '',
+                        options: [
+                            { label: __('Default'), value: '' },
+                            { label: __('Top'), value: 'top' },
+                            { label: __('Middle'), value: 'middle' },
+                            { label: __('Bottom'), value: 'bottom' },
+                        ],
+                        onChange: (value) => updateCells({ verticalAlign: value }),
+                    })),
+                    el(SelectControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Font family'),
+                        value: active.fontFamily || '',
+                        options: [{ label: __('Default'), value: '' }].concat(
+                            fontFamilies.map((family) => ({ label: family.name || family.slug, value: family.fontFamily }))
+                        ),
+                        onChange: (value) => updateCells({ fontFamily: value }),
+                    })),
+                    el(SelectControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Font weight'),
+                        value: active.fontWeight || '',
+                        options: [{ label: __('Default'), value: '' }].concat(
+                            [100, 200, 300, 400, 500, 600, 700, 800, 900].map((weight) => ({ label: String(weight), value: String(weight) }))
+                        ),
+                        onChange: (value) => updateCells({ fontWeight: value }),
+                    })),
+                    el(FontSizePicker, {
+                        __next40pxDefaultSize: true,
+                        value: active.fontSize,
+                        onChange: (value) => updateCells({ fontSize: value }),
+                        withReset: true,
+                    }),
+                    el(TextControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Line height'),
+                        type: 'number',
+                        min: 0,
+                        step: 0.1,
+                        value: active.lineHeight || '',
+                        onChange: (value) => updateCells({ lineHeight: /^\d*\.?\d+$/.test(value) ? value : '' }),
+                    })),
+                    el(RangeControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Border width (px)'),
+                        min: 0,
+                        max: 10,
+                        allowReset: true,
+                        value: fromPx(active.borderWidth),
+                        onChange: (value) => updateCells({ borderWidth: toPx(value) }),
+                    })),
+                    el(SelectControl, Object.assign({}, CONTROL_PROPS, {
+                        label: __('Border style'),
+                        value: active.borderStyle || '',
+                        options: [
+                            { label: __('Default'), value: '' },
+                            { label: __('Solid'), value: 'solid' },
+                            { label: __('Dashed'), value: 'dashed' },
+                            { label: __('Dotted'), value: 'dotted' },
+                            { label: __('Double'), value: 'double' },
+                            { label: __('None'), value: 'none' },
+                        ],
+                        onChange: (value) => updateCells({ borderStyle: value }),
+                    }))
+                )
+            ),
+            el(PanelColorSettings, {
+                title: __('Colors'),
+                initialOpen: false,
+                colorSettings: [
+                    { label: __('Text color'), value: active.color, onChange: (value) => updateCells({ color: value }) },
+                    { label: __('Background color'), value: active.backgroundColor, onChange: (value) => updateCells({ backgroundColor: value }) },
+                    { label: __('Border color'), value: active.borderColor, onChange: (value) => updateCells({ borderColor: value }) },
+                ],
+            })
+        ) : null;
+
+        // ---------- Table ----------
+        const table = el('table', { className: CLASS_TABLE },
+            el('tbody', {},
+                rowsOfCells.map((rowEntries, r) => el('tr', { key: r },
+                    rowEntries.map((entry) => {
+                        const key = cellKey(entry.r, entry.c);
+                        const isCellSelected = selected.some((e) => e === entry);
+                        return el(entry.cell.tag, Object.assign(cellAttributes(entry, isCellSelected ? SELECTED_CELL_STYLE : null), {
+                            key,
+                            onMouseDown: (event) => {
+                                pointerSelecting.current = true;
+                                pickCell(entry, event);
+                            },
+                            onMouseUp: () => {
+                                pointerSelecting.current = false;
+                            },
+                            // Keyboard users select a cell by moving focus into it.
+                            onFocus: () => {
+                                if (pointerSelecting.current || isCellSelected) return;
+                                setSelection([key]);
+                            },
+                        }),
+                            el(RichText, {
+                                tagName: 'div',
+                                value: entry.cell.content,
+                                onChange: (value) => updateContent(entry, value),
+                                placeholder: __('Enter text…'),
+                                'aria-label': sprintf(__('Row %1$d, column %2$d'), entry.r + 1, entry.c + 1),
+                            })
+                        );
+                    })
+                ))
+            )
+        );
+
+        return el(Fragment, {},
+            toolbar,
+            el(InspectorControls, {}, selectionPanel, stylePanels),
+            el('figure', blockProps, table)
+        );
+    }
+
+    // ================== SAVE ==================
+
+    function TableSave({ attributes }) {
+        const grid = toGrid(attributes.rows);
+        return el('figure', useBlockProps.save({ className: 'wp-block-table' }),
+            el('table', { className: CLASS_TABLE },
+                el('tbody', {},
+                    cellsByRow(grid).map((rowEntries, r) => el('tr', { key: r },
+                        rowEntries.map((entry) => el(entry.cell.tag, cellAttributes(entry),
+                            el(RichText.Content, { value: entry.cell.content })
+                        ))
+                    ))
+                )
+            )
+        );
+    }
+
+    // ================== DEPRECATIONS ==================
+
+    // Version 1: <table> root, inline border shorthand, default cells with sample text.
+    // The save function is kept exactly as it was so existing posts still validate and migrate.
+    const deprecatedV1 = {
         attributes: {
             rows: {
                 type: 'array',
                 default: [
-                    { cells: [ { content: 'Cell 1', tag: 'td', rowspan: 1, colspan: 1, style: {} }, { content: 'Cell 2', tag: 'td', rowspan: 1, colspan: 1, style: {} } ] },
-                    { cells: [ { content: 'Cell 3', tag: 'td', rowspan: 1, colspan: 1, style: {} }, { content: 'Cell 4', tag: 'td', rowspan: 1, colspan: 1, style: {} } ] }
-                ]
-            }
+                    { cells: [{ content: 'Cell 1', tag: 'td', rowspan: 1, colspan: 1, style: {} }, { content: 'Cell 2', tag: 'td', rowspan: 1, colspan: 1, style: {} }] },
+                    { cells: [{ content: 'Cell 3', tag: 'td', rowspan: 1, colspan: 1, style: {} }, { content: 'Cell 4', tag: 'td', rowspan: 1, colspan: 1, style: {} }] },
+                ],
+            },
         },
-        edit: function(props) {
-            const { attributes, setAttributes } = props;
-            const [selectedCells, setSelectedCells] = useState([]); // Array of { r, c }
-
-            // Get the grid matrix (Grid Math) to know the actual position of each cell
-            const buildGrid = (rows) => {
-                const grid = [];
-                rows.forEach((row, r) => {
-                    if (!grid[r]) grid[r] = [];
-                    let colIndex = 0;
-                    row.cells.forEach((cell, c) => {
-                        while (grid[r][colIndex]) colIndex++; 
-                        const startCol = colIndex;
-                        for (let rs = 0; rs < (cell.rowspan || 1); rs++) {
-                            for (let cs = 0; cs < (cell.colspan || 1); cs++) {
-                                if (!grid[r + rs]) grid[r + rs] = [];
-                                grid[r + rs][startCol + cs] = { r, c, cell };
-                            }
-                        }
-                    });
-                });
-                return grid;
-            };
-
-            const grid = buildGrid(attributes.rows);
-            
-            const getVCol = (r, c) => {
-                for (let i = 0; i < grid[r].length; i++) {
-                    if (grid[r][i] && grid[r][i].r === r && grid[r][i].c === c) return i;
-                }
-                return -1;
-            };
-
-            const updateCellContent = (r, c, content) => {
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows[r].cells[c].content = content;
-                setAttributes({ rows: newRows });
-            };
-
-            const updateCellTag = (tag) => {
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                selectedCells.forEach(sel => {
-                    newRows[sel.r].cells[sel.c].tag = tag;
-                });
-                setAttributes({ rows: newRows });
-            };
-
-            const updateCellStyle = (styleProps) => {
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                selectedCells.forEach(sel => {
-                    if (!newRows[sel.r].cells[sel.c].style) newRows[sel.r].cells[sel.c].style = {};
-                    // Remove property if value is undefined or empty (to clean up CSS)
-                    Object.keys(styleProps).forEach(key => {
-                        if (styleProps[key] === undefined || styleProps[key] === '') {
-                            delete newRows[sel.r].cells[sel.c].style[key];
-                        } else {
-                            newRows[sel.r].cells[sel.c].style[key] = styleProps[key];
-                        }
-                    });
-                });
-                setAttributes({ rows: newRows });
-            };
-
-            // ================== MERGE & SPLIT OPERATIONS ==================
-            const mergeRight = () => {
-                if (selectedCells.length !== 1) return;
-                const { r, c } = selectedCells[0];
-                const vCol = getVCol(r, c);
-                const targetCell = attributes.rows[r].cells[c];
-                const rightVCol = vCol + (targetCell.colspan || 1);
-                
-                if (!grid[r] || !grid[r][rightVCol]) return alert(__('Không có ô bên phải để gộp!', 'mytheme'));
-                const rightCellInfo = grid[r][rightVCol];
-                if (rightCellInfo.r !== r) return alert(__('Ô bên phải thuộc hàng khác, không thể gộp!', 'mytheme'));
-                
-                const rightCell = rightCellInfo.cell;
-                if ((targetCell.rowspan || 1) !== (rightCell.rowspan || 1)) return alert(__('Hai ô phải có cùng chiều cao (Rowspan) để gộp!', 'mytheme'));
-
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows[r].cells[c].colspan = (targetCell.colspan || 1) + (rightCell.colspan || 1);
-                if (rightCell.content) newRows[r].cells[c].content += ' ' + rightCell.content;
-                newRows[rightCellInfo.r].cells.splice(rightCellInfo.c, 1);
-                
-                setAttributes({ rows: newRows });
-            };
-
-            const mergeDown = () => {
-                if (selectedCells.length !== 1) return;
-                const { r, c } = selectedCells[0];
-                const vCol = getVCol(r, c);
-                const targetCell = attributes.rows[r].cells[c];
-                const downVRow = r + (targetCell.rowspan || 1);
-                
-                if (!grid[downVRow] || !grid[downVRow][vCol]) return alert(__('Không có ô bên dưới để gộp!', 'mytheme'));
-                const downCellInfo = grid[downVRow][vCol];
-                const downCell = downCellInfo.cell;
-                
-                if ((targetCell.colspan || 1) !== (downCell.colspan || 1)) return alert(__('Hai ô phải có cùng chiều rộng (Colspan) để gộp!', 'mytheme'));
-                if (getVCol(downCellInfo.r, downCellInfo.c) !== vCol) return alert(__('Ô bên dưới không căn lề khớp với ô này!', 'mytheme'));
-
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows[r].cells[c].rowspan = (targetCell.rowspan || 1) + (downCell.rowspan || 1);
-                if (downCell.content) newRows[r].cells[c].content += '<br>' + downCell.content;
-                newRows[downCellInfo.r].cells.splice(downCellInfo.c, 1);
-                
-                setAttributes({ rows: newRows });
-            };
-
-            const splitCell = () => {
-                if (selectedCells.length !== 1) return;
-                const { r, c } = selectedCells[0];
-                const targetCell = attributes.rows[r].cells[c];
-                const rs = targetCell.rowspan || 1;
-                const cs = targetCell.colspan || 1;
-                if (rs === 1 && cs === 1) return;
-                
-                const vCol = getVCol(r, c);
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                
-                newRows[r].cells[c].rowspan = 1;
-                newRows[r].cells[c].colspan = 1;
-                
-                for (let i = 0; i < cs - 1; i++) {
-                    newRows[r].cells.splice(c + 1, 0, { content: '', tag: targetCell.tag, rowspan: 1, colspan: 1, style: {} });
-                }
-                
-                for (let i = 1; i < rs; i++) {
-                    const targetR = r + i;
-                    let insertIdx = 0;
-                    for (let col = 0; col < vCol; col++) {
-                        if (grid[targetR][col] && grid[targetR][col].r === targetR) {
-                            insertIdx = Math.max(insertIdx, grid[targetR][col].c + 1);
-                        }
-                    }
-                    for (let k = 0; k < cs; k++) {
-                        newRows[targetR].cells.splice(insertIdx + k, 0, { content: '', tag: targetCell.tag, rowspan: 1, colspan: 1, style: {} });
-                    }
-                }
-                setAttributes({ rows: newRows });
-                setSelectedCells([{ r, c }]); // Maintain selection on the top-left cell
-            };
-
-            const mergeSelected = () => {
-                if (selectedCells.length <= 1) return;
-                
-                const cellsData = selectedCells.map(sel => {
-                    const cell = attributes.rows[sel.r].cells[sel.c];
-                    return {
-                        r: sel.r,
-                        c: sel.c,
-                        vRow: sel.r,
-                        vCol: getVCol(sel.r, sel.c),
-                        rs: cell.rowspan || 1,
-                        cs: cell.colspan || 1,
-                        content: cell.content
-                    };
-                });
-
-                const minR = Math.min(...cellsData.map(c => c.vRow));
-                const maxR = Math.max(...cellsData.map(c => c.vRow + c.rs - 1));
-                const minC = Math.min(...cellsData.map(c => c.vCol));
-                const maxC = Math.max(...cellsData.map(c => c.vCol + c.cs - 1));
-
-                const targetArea = (maxR - minR + 1) * (maxC - minC + 1);
-                const selectedArea = cellsData.reduce((sum, c) => sum + (c.rs * c.cs), 0);
-
-                if (targetArea !== selectedArea) {
-                    return alert(__('Vùng chọn phải tạo thành một hình chữ nhật hoàn chỉnh để có thể gộp!', 'mytheme'));
-                }
-
-                const topLeft = cellsData.find(c => c.vRow === minR && c.vCol === minC);
-                if (!topLeft) return alert(__('Lỗi thuật toán tìm ô gốc!', 'mytheme'));
-
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                
-                cellsData.sort((a, b) => a.vRow - b.vRow || a.vCol - b.vCol);
-                const combinedContent = cellsData.map(c => c.content).filter(Boolean).join('<br>');
-                
-                newRows[topLeft.r].cells[topLeft.c].rowspan = maxR - minR + 1;
-                newRows[topLeft.r].cells[topLeft.c].colspan = maxC - minC + 1;
-                newRows[topLeft.r].cells[topLeft.c].content = combinedContent;
-
-                cellsData.sort((a, b) => b.r - a.r || b.c - a.c);
-                cellsData.forEach(c => {
-                    if (!(c.r === topLeft.r && c.c === topLeft.c)) {
-                        newRows[c.r].cells.splice(c.c, 1);
-                    }
-                });
-
-                setAttributes({ rows: newRows });
-                setSelectedCells([{ r: topLeft.r, c: topLeft.c }]);
-            };
-
-            // ================== ADD / REMOVE ROWS & COLUMNS ==================
-            const addRow = (offset) => {
-                if (selectedCells.length !== 1) return;
-                const { r } = selectedCells[0];
-                const index = r + offset;
-                const cols = grid[0].length;
-                const newRow = { cells: Array(cols).fill(0).map(() => ({ content: '', tag: 'td', rowspan: 1, colspan: 1, style: {} })) };
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows.splice(index, 0, newRow);
-                setAttributes({ rows: newRows });
-                setSelectedCells([]);
-            };
-
-            const addColumn = (offset) => {
-                if (selectedCells.length !== 1) return;
-                const { r, c } = selectedCells[0];
-                const vColIndex = getVCol(r, c) + offset;
-                
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows.forEach((row, rowIdx) => {
-                    let insertIdx = 0;
-                    let shouldInsert = true;
-                    if (grid[rowIdx][vColIndex]) {
-                        const cellInfo = grid[rowIdx][vColIndex];
-                        const cellVCol = getVCol(cellInfo.r, cellInfo.c);
-                        if (cellVCol < vColIndex && cellVCol + (cellInfo.cell.colspan || 1) > vColIndex) {
-                            if (cellInfo.r === rowIdx) { 
-                                newRows[rowIdx].cells[cellInfo.c].colspan = (newRows[rowIdx].cells[cellInfo.c].colspan || 1) + 1;
-                            }
-                            shouldInsert = false;
-                        } else {
-                            insertIdx = cellInfo.r === rowIdx ? cellInfo.c : newRows[rowIdx].cells.length;
-                        }
-                    } else {
-                        insertIdx = newRows[rowIdx].cells.length;
-                    }
-                    if (shouldInsert) {
-                        newRows[rowIdx].cells.splice(insertIdx, 0, { content: '', tag: 'td', rowspan: 1, colspan: 1, style: {} });
-                    }
-                });
-                setAttributes({ rows: newRows });
-                setSelectedCells([]);
-            };
-
-            const deleteRow = () => {
-                if (selectedCells.length !== 1) return;
-                const { r } = selectedCells[0];
-                if (attributes.rows.length <= 1) return alert(__('Không thể xóa hàng cuối cùng!', 'mytheme'));
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows.splice(r, 1);
-                setAttributes({ rows: newRows });
-                setSelectedCells([]);
-            };
-
-            const deleteColumn = () => {
-                if (selectedCells.length !== 1) return;
-                const { r, c } = selectedCells[0];
-                const vColIndex = getVCol(r, c);
-                if (grid[0].length <= 1) return alert(__('Không thể xóa cột cuối cùng!', 'mytheme'));
-                const newRows = JSON.parse(JSON.stringify(attributes.rows));
-                newRows.forEach((row, rowIdx) => {
-                    if (grid[rowIdx][vColIndex]) {
-                        const cellInfo = grid[rowIdx][vColIndex];
-                        if (cellInfo.r === rowIdx) {
-                            if ((cellInfo.cell.colspan || 1) > 1) {
-                                newRows[rowIdx].cells[cellInfo.c].colspan -= 1;
-                            } else {
-                                newRows[rowIdx].cells.splice(cellInfo.c, 1);
-                            }
-                        }
-                    }
-                });
-                setAttributes({ rows: newRows });
-                setSelectedCells([]);
-            };
-
-            // ================== QUICK MULTI-SELECT ==================
-            const selectAll = () => {
-                const all = [];
-                attributes.rows.forEach((row, r) => {
-                    row.cells.forEach((cell, c) => all.push({ r, c }));
-                });
-                setSelectedCells(all);
-            };
-
-            const selectRow = () => {
-                if (selectedCells.length !== 1) return;
-                const r = selectedCells[0].r;
-                const rowCells = [];
-                const seen = new Set();
-                for (let i = 0; i < grid[r].length; i++) {
-                    if (grid[r][i]) {
-                        const key = grid[r][i].r + '-' + grid[r][i].c;
-                        if (!seen.has(key)) {
-                            seen.add(key);
-                            rowCells.push({ r: grid[r][i].r, c: grid[r][i].c });
-                        }
-                    }
-                }
-                setSelectedCells(rowCells);
-            };
-
-            const selectCol = () => {
-                if (selectedCells.length !== 1) return;
-                const vCol = getVCol(selectedCells[0].r, selectedCells[0].c);
-                const colCells = [];
-                const seen = new Set();
-                for (let r = 0; r < grid.length; r++) {
-                    if (grid[r][vCol]) {
-                        const key = grid[r][vCol].r + '-' + grid[r][vCol].c;
-                        if (!seen.has(key)) {
-                            seen.add(key);
-                            colCells.push({ r: grid[r][vCol].r, c: grid[r][vCol].c });
-                        }
-                    }
-                }
-                setSelectedCells(colCells);
-            };
-
-            // TOOLBAR UI
-            const blockControls = selectedCells.length > 0 ? el(BlockControls, {},
-                el(ToolbarGroup, {},
-                    selectedCells.length === 1 && el(Fragment, {},
-                        el(ToolbarButton, { icon: 'table-row-before', title: __('Thêm hàng lên trên', 'mytheme'), onClick: () => addRow(0) }),
-                        el(ToolbarButton, { icon: 'table-row-after', title: __('Thêm hàng xuống dưới', 'mytheme'), onClick: () => addRow(1) }),
-                        el(ToolbarButton, { icon: 'table-col-before', title: __('Thêm cột bên trái', 'mytheme'), onClick: () => addColumn(0) }),
-                        el(ToolbarButton, { icon: 'table-col-after', title: __('Thêm cột bên phải', 'mytheme'), onClick: () => addColumn(1) }),
-                        el(ToolbarButton, { icon: 'trash', title: __('Xóa hàng này', 'mytheme'), onClick: () => deleteRow() }),
-                        el(ToolbarButton, { icon: 'trash', title: __('Xóa cột này', 'mytheme'), onClick: () => deleteColumn() })
-                    ),
-                    selectedCells.length === 1 && el(ToolbarButton, { icon: 'stretch-wide', title: __('Chọn cả hàng', 'mytheme'), onClick: selectRow }),
-                    selectedCells.length === 1 && el(ToolbarButton, { icon: 'menu-alt', title: __('Chọn cả cột', 'mytheme'), onClick: selectCol }),
-                    el(ToolbarButton, { icon: 'grid-view', title: __('Chọn tất cả', 'mytheme'), onClick: selectAll })
-                )
-            ) : null;
-
-            // INSPECTOR UI
-            let activeStyle = {};
-            let isMerged = false;
-            let activeTag = 'td';
-            if (selectedCells.length > 0) {
-                // Get the style of the first cell in the selection as the display template
-                const firstCell = attributes.rows[selectedCells[0].r].cells[selectedCells[0].c];
-                activeStyle = firstCell.style || {};
-                activeTag = firstCell.tag || 'td';
-                if ((firstCell.rowspan || 1) > 1 || (firstCell.colspan || 1) > 1) isMerged = true;
-            }
-
-            const inspectorControls = selectedCells.length > 0 ? el(InspectorControls, {},
-                selectedCells.length === 1 && el(PanelBody, { title: __('Công cụ chọn nhanh', 'mytheme'), initialOpen: true },
-                    el(ButtonGroup, { style: { display: 'flex', flexWrap: 'wrap', gap: '5px' } },
-                        el(Button, { variant: 'secondary', onClick: selectRow, style: {flex: 1} }, __('Chọn Hàng', 'mytheme')),
-                        el(Button, { variant: 'secondary', onClick: selectCol, style: {flex: 1} }, __('Chọn Cột', 'mytheme')),
-                        el(Button, { variant: 'primary', onClick: selectAll, style: {width: '100%'} }, __('Chọn Tất Cả (Toàn Bảng)', 'mytheme'))
-                    )
-                ),
-                selectedCells.length === 1 && el(PanelBody, { title: __('Thao tác Bảng (Merge / Split)', 'mytheme'), initialOpen: true },
-                    el(ButtonGroup, { style: { display: 'flex', flexWrap: 'wrap', gap: '5px' } },
-                        el(Button, { variant: 'secondary', onClick: mergeRight }, __('Gộp sang Phải', 'mytheme')),
-                        el(Button, { variant: 'secondary', onClick: mergeDown }, __('Gộp xuống Dưới', 'mytheme')),
-                        isMerged && el(Button, { variant: 'primary', isDestructive: true, onClick: splitCell, style: {width: '100%'} }, __('Tách Ô (Split)', 'mytheme'))
-                    )
-                ),
-                selectedCells.length > 1 && el(PanelBody, { title: __('Gộp Nhiều Ô (Multi-Merge)', 'mytheme'), initialOpen: true },
-                    el(Button, { variant: 'primary', onClick: mergeSelected, style: {width: '100%'} }, __('Gộp Tất Cả Các Ô Đã Chọn', 'mytheme'))
-                ),
-                el(PanelBody, { title: __('Thiết lập Style chung (' + selectedCells.length + ' ô đang chọn)', 'mytheme'), initialOpen: true },
-                    el(BaseControl, { label: __('Màu Chữ (Text Color)', 'mytheme') },
-                        el(ColorPalette, {
-                            value: activeStyle.color,
-                            onChange: (v) => updateCellStyle({ color: v })
-                        })
-                    ),
-                    el(BaseControl, { label: __('Màu Nền (Background Color)', 'mytheme') },
-                        el(ColorPalette, {
-                            value: activeStyle.backgroundColor,
-                            onChange: (v) => updateCellStyle({ backgroundColor: v })
-                        })
-                    ),
-                    el(SelectControl, {
-                        label: __('Loại Ô (Thẻ HTML)', 'mytheme'),
-                        value: activeTag,
-                        options: [
-                            { label: __('Dữ liệu (TD)', 'mytheme'), value: 'td' },
-                            { label: __('Tiêu đề (TH)', 'mytheme'), value: 'th' }
-                        ],
-                        onChange: (v) => updateCellTag(v)
-                    }),
-                    el(SelectControl, {
-                        label: __('Căn lề ngang (Text Align)', 'mytheme'),
-                        value: activeStyle.textAlign || '',
-                        options: [
-                            { label: __('Mặc định', 'mytheme'), value: '' },
-                            { label: __('Trái (Left)', 'mytheme'), value: 'left' },
-                            { label: __('Giữa (Center)', 'mytheme'), value: 'center' },
-                            { label: __('Phải (Right)', 'mytheme'), value: 'right' },
-                            { label: __('Đều 2 bên (Justify)', 'mytheme'), value: 'justify' }
-                        ],
-                        onChange: (v) => updateCellStyle({ textAlign: v })
-                    }),
-                    el(SelectControl, {
-                        label: __('Căn lề dọc (Vertical Align)', 'mytheme'),
-                        value: activeStyle.verticalAlign || '',
-                        options: [
-                            { label: __('Mặc định', 'mytheme'), value: '' },
-                            { label: __('Trên (Top)', 'mytheme'), value: 'top' },
-                            { label: __('Giữa (Middle)', 'mytheme'), value: 'middle' },
-                            { label: __('Dưới (Bottom)', 'mytheme'), value: 'bottom' }
-                        ],
-                        onChange: (v) => updateCellStyle({ verticalAlign: v })
-                    }),
-                    el(SelectControl, {
-                        label: __('Font Family', 'mytheme'),
-                        value: activeStyle.fontFamily || '',
-                        options: FONT_FAMILIES,
-                        onChange: (v) => updateCellStyle({ fontFamily: v })
-                    }),
-                    el(SelectControl, {
-                        label: __('Font Weight', 'mytheme'),
-                        value: activeStyle.fontWeight || '',
-                        options: FONT_WEIGHTS,
-                        onChange: (v) => updateCellStyle({ fontWeight: v })
-                    }),
-                    el(RangeControl, {
-                        label: __('Font Size (px)', 'mytheme'),
-                        min: 10, max: 100,
-                        value: activeStyle.fontSize ? parseInt(activeStyle.fontSize) : 0,
-                        onChange: (v) => updateCellStyle({ fontSize: v ? v + 'px' : undefined })
-                    }),
-                    el(TextControl, {
-                        label: __('Line Height (vd: 1.5)', 'mytheme'),
-                        value: activeStyle.lineHeight || '',
-                        onChange: (v) => updateCellStyle({ lineHeight: v })
-                    }),
-                    el(RangeControl, {
-                        label: __('Độ dày Viền (Border Width px)', 'mytheme'),
-                        min: 0, max: 20,
-                        value: activeStyle.borderWidth ? parseInt(activeStyle.borderWidth) : 0,
-                        onChange: (v) => updateCellStyle({ borderWidth: v ? v + 'px' : undefined })
-                    }),
-                    el(SelectControl, {
-                        label: __('Kiểu Viền (Border Style)', 'mytheme'),
-                        value: activeStyle.borderStyle || 'solid',
-                        options: [
-                            { label: 'Solid (Nét liền)', value: 'solid' },
-                            { label: 'Dashed (Nét đứt)', value: 'dashed' },
-                            { label: 'Dotted (Chấm bi)', value: 'dotted' },
-                            { label: 'None (Không viền)', value: 'none' }
-                        ],
-                        onChange: (v) => updateCellStyle({ borderStyle: v })
-                    }),
-                    el(BaseControl, { label: __('Màu Viền (Border Color)', 'mytheme') },
-                        el(ColorPalette, {
-                            value: activeStyle.borderColor,
-                            onChange: (v) => updateCellStyle({ borderColor: v })
-                        })
-                    )
-                )
-            ) : null;
-
-            // RENDER TABLE
-            const tableUI = el('table', { className: 'wp-block-original-table wp-block-table', style: { borderCollapse: 'collapse', width: '100%', border: '1px solid #ccc' } },
-                el('tbody', {},
-                    attributes.rows.map((row, r) => 
-                        el('tr', { key: r },
-                            row.cells.map((cell, c) => {
-                                const isSelected = selectedCells.some(sel => sel.r === r && sel.c === c);
-                                const hasCustomBorder = cell.style && (cell.style.borderWidth || cell.style.borderColor);
-                                const cellStyle = { 
-                                    ...(cell.style || {}),
-                                    border: isSelected ? '2px solid var(--wp-admin-theme-color, #007cba)' : (hasCustomBorder ? `${cell.style.borderWidth || '1px'} ${cell.style.borderStyle || 'solid'} ${cell.style.borderColor || '#ccc'}` : '1px solid #ccc'),
-                                    padding: '10px',
-                                    minWidth: '50px'
-                                };
-                                return el(cell.tag || 'td', {
-                                    key: c,
-                                    rowSpan: cell.rowspan > 1 ? cell.rowspan : undefined,
-                                    colSpan: cell.colspan > 1 ? cell.colspan : undefined,
-                                    style: cellStyle,
-                                    onClick: (e) => {
-                                        if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                                            if (isSelected) {
-                                                setSelectedCells(selectedCells.filter(sel => !(sel.r === r && sel.c === c)));
-                                            } else {
-                                                setSelectedCells([...selectedCells, { r, c }]);
-                                            }
-                                        } else {
-                                            setSelectedCells([{ r, c }]);
-                                        }
-                                    }
-                                },
-                                    el(RichText, {
-                                        tagName: 'div',
-                                        value: cell.content,
-                                        onChange: (v) => updateCellContent(r, c, v),
-                                        placeholder: __('Nhập nội dung...', 'mytheme')
-                                    })
-                                )
-                            })
-                        )
-                    )
-                )
-            );
-
-            return el(Fragment, {}, blockControls, inspectorControls, tableUI);
-        },
-        save: function(props) {
+        supports: {},
+        save: function (props) {
             const { attributes } = props;
             return el('table', { className: 'wp-block-original-table wp-block-table' },
                 el('tbody', {},
-                    attributes.rows.map((row, r) => 
+                    attributes.rows.map((row, r) =>
                         el('tr', { key: r },
-                            row.cells.map((cell, c) => 
+                            row.cells.map((cell, c) =>
                                 el(cell.tag || 'td', {
                                     key: c,
                                     rowSpan: cell.rowspan > 1 ? cell.rowspan : undefined,
                                     colSpan: cell.colspan > 1 ? cell.colspan : undefined,
                                     style: {
                                         ...(cell.style || {}),
-                                        border: (cell.style && (cell.style.borderWidth || cell.style.borderColor)) ? `${cell.style.borderWidth || '1px'} ${cell.style.borderStyle || 'solid'} ${cell.style.borderColor || '#ccc'}` : undefined
-                                    }
+                                        border: (cell.style && (cell.style.borderWidth || cell.style.borderColor)) ? `${cell.style.borderWidth || '1px'} ${cell.style.borderStyle || 'solid'} ${cell.style.borderColor || '#ccc'}` : undefined,
+                                    },
                                 },
-                                    el(wp.blockEditor.RichText.Content, {
-                                        value: cell.content
-                                    })
+                                    el(RichText.Content, { value: cell.content })
                                 )
                             )
                         )
                     )
                 )
             );
-        }
+        },
+        migrate: (attributes) => Object.assign({}, attributes, { rows: fromGrid(toGrid(attributes.rows)) }),
+    };
+
+    // ================== TRANSFORMS ==================
+
+    const CORE_TABLE_SECTIONS = ['head', 'body', 'foot'];
+
+    const transforms = {
+        from: [{
+            type: 'block',
+            blocks: ['core/table'],
+            isMatch: (attributes) => CORE_TABLE_SECTIONS.some((section) => (attributes[section] || []).length),
+            transform: (attributes) => createBlock(BLOCK_NAME, {
+                rows: fromGrid(toGrid([].concat(...CORE_TABLE_SECTIONS.map((section) => (attributes[section] || []).map((row) => ({
+                    cells: (row.cells || []).map((cell) => ({
+                        content: String(cell.content === undefined || cell.content === null ? '' : cell.content),
+                        tag: cell.tag === 'th' ? 'th' : 'td',
+                        rowspan: cell.rowspan,
+                        colspan: cell.colspan,
+                        style: cell.align ? { textAlign: cell.align } : {},
+                    })),
+                })))))),
+            }),
+        }],
+        to: [{
+            type: 'block',
+            blocks: ['core/table'],
+            transform: (attributes) => createBlock('core/table', {
+                body: fromGrid(toGrid(attributes.rows)).map((row) => ({
+                    cells: row.cells.map((cell) => {
+                        const out = { content: cell.content, tag: cell.tag };
+                        if (cell.colspan > 1) out.colspan = String(cell.colspan);
+                        if (cell.rowspan > 1) out.rowspan = String(cell.rowspan);
+                        if (['left', 'center', 'right'].includes(cell.style && cell.style.textAlign)) out.align = cell.style.textAlign;
+                        return out;
+                    }),
+                })),
+            }),
+        }],
+    };
+
+    registerBlockType(BLOCK_NAME, {
+        icon: 'grid-view',
+        edit: TableEdit,
+        save: TableSave,
+        transforms,
+        deprecated: [deprecatedV1],
     });
 
 })(window.wp);

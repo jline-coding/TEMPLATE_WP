@@ -2,6 +2,7 @@ import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, mkdirSync, createWriteStream, rmSync, renameSync, unlinkSync, readFileSync } from 'fs';
 import { get } from 'https';
+import { createHash } from 'crypto';
 import AdmZip from 'adm-zip';
 import { ensureRootBridgeFiles } from './wp-bridge.js';
 
@@ -44,8 +45,23 @@ const SOURCE_FOLDER_NAME = resolveSourceFolder();
 const FOLDER_WP = resolveFolderWp();
 const PUBLIC_DIR = resolve(ROOT, SOURCE_FOLDER_NAME);
 const WP_DIR = FOLDER_WP ? resolve(PUBLIC_DIR, FOLDER_WP) : PUBLIC_DIR;
+/** Optional "wp_version" in deploy-config.json pins the WordPress release ("latest" or empty = newest). */
+function resolveConfiguredVersion() {
+  try {
+    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
+    const raw = config.wp_version === undefined || config.wp_version === null ? '' : String(config.wp_version).trim();
+    if (!raw || raw.toLowerCase() === 'latest') return null;
+    if (!/^\d+\.\d+(\.\d+)?$/.test(raw)) {
+      console.warn(`⚠️ Ignoring wp_version "${raw}" in deploy-config.json (expected a version such as 6.7.1). Using the latest release.`);
+      return null;
+    }
+    return raw;
+  } catch { /* fallback */ }
+  return null;
+}
+
 const versionArg = process.argv.find(arg => arg.startsWith('--version='));
-const version = versionArg ? versionArg.split('=')[1] : null;
+const version = versionArg ? versionArg.split('=')[1] : resolveConfiguredVersion();
 
 const WP_DOWNLOAD_URL = version 
     ? `https://ja.wordpress.org/wordpress-${version}-ja.zip`
@@ -111,6 +127,43 @@ async function downloadFile(url, dest, maxRetries = 3) {
             await new Promise(r => setTimeout(r, delay * 1000));
         }
     }
+}
+
+/** Fetches a small text resource; resolves null when it is unavailable. */
+function fetchText(url) {
+    return new Promise((resolveText) => {
+        const parsedUrl = new URL(url);
+        get({ hostname: parsedUrl.hostname, path: parsedUrl.pathname + parsedUrl.search, headers: { 'User-Agent': 'Mozilla/5.0' } }, (response) => {
+            if (response.statusCode === 301 || response.statusCode === 302) {
+                response.resume();
+                return fetchText(response.headers.location).then(resolveText);
+            }
+            if (response.statusCode !== 200) { response.resume(); return resolveText(null); }
+            let body = '';
+            response.setEncoding('utf8');
+            response.on('data', (chunk) => { body += chunk; });
+            response.on('end', () => resolveText(body));
+        }).on('error', () => resolveText(null));
+    });
+}
+
+/**
+ * Compares the archive with the SHA-1 checksum published next to it.
+ * A missing checksum only warns; a mismatch stops the install.
+ */
+async function verifyChecksum(url, zipPath) {
+    const published = await fetchText(`${url}.sha1`);
+    const expected = published ? published.trim().split(/\s+/)[0].toLowerCase() : '';
+    if (!/^[0-9a-f]{40}$/.test(expected)) {
+        console.warn('   ⚠️ No SHA-1 checksum was published for this archive; skipping the integrity check.');
+        return;
+    }
+    const actual = createHash('sha1').update(readFileSync(zipPath)).digest('hex');
+    if (actual !== expected) {
+        try { unlinkSync(zipPath); } catch { /* ignore */ }
+        throw new Error(`Checksum mismatch for ${url} (expected ${expected}, got ${actual}). The download was removed; run the command again.`);
+    }
+    console.log('   ✓ SHA-1 checksum verified');
 }
 
 async function main() {
@@ -184,6 +237,7 @@ async function main() {
             console.log(`[1/3] Downloading latest WordPress (JA) from: ${WP_DOWNLOAD_URL}...`);
         }
         await downloadFile(WP_DOWNLOAD_URL, WP_ZIP_PATH);
+        await verifyChecksum(WP_DOWNLOAD_URL, WP_ZIP_PATH);
         console.log(`   ✓ Download complete (${WP_ZIP_PATH})`);
 
         console.log(`\n[2/3] Extracting zip file...`);

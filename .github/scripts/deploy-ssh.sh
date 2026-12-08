@@ -2,8 +2,10 @@
 set -e
 
 # ─────────────────────────────────────────────
-# 🚀 BASH SCRIPT DEPLOY QUA SSH/RSYNC
-# Dành riêng cho WordPress, an toàn 100%
+# 🚀 WordPress deploy over SSH / rsync
+# First deploy: zip + scp + unzip. Later deploys: rsync of the theme and plugins.
+# Server-side data is preserved: Mailform Pro runtime data, plugins not managed by
+# this repository, and .htaccess rules outside the deploy-managed sections.
 # ─────────────────────────────────────────────
 
 ENVIRONMENT=${DEPLOY_ENV:-test}
@@ -15,7 +17,7 @@ echo "╚═══════════════════════�
 echo ""
 
 if [ ! -f "deploy-config.json" ]; then
-    echo "❌ LỖI: Không tìm thấy deploy-config.json"
+    echo "❌ ERROR: deploy-config.json not found"
     exit 1
 fi
 
@@ -27,19 +29,27 @@ FOLDER_WP=$(jq -r '
 ' deploy-config.json | sed -e 's/^[ \t\/]*//' -e 's/[ \t\/]*$//')
 BASIC_AUTH_USER=$(jq -r ".${ENVIRONMENT}.basic_auth.username // empty" deploy-config.json)
 BASIC_AUTH_PASS=$(jq -r ".${ENVIRONMENT}.basic_auth.password // empty" deploy-config.json)
+# Optional: "standard" (default) or "suexec" Mailform Pro permissions.
+MFP_MODE=$(jq -r ".${ENVIRONMENT}.mailformpro_permissions // .mailformpro_permissions // \"standard\"" deploy-config.json)
+# DEPLOY_DRY_RUN=true lists what would change on the server without writing anything.
+DRY_RUN=false
+[ "${DEPLOY_DRY_RUN:-false}" = "true" ] && DRY_RUN=true
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MFP_TOOL="$SCRIPT_DIR/mailformpro.cjs"
+HTACCESS_TOOL="$SCRIPT_DIR/htaccess-merge.cjs"
 
 if [ -z "$PROJECT_DIR" ]; then
-    echo "❌ LỖI: Thiếu cấu hình project_dir"
+    echo "❌ ERROR: project_dir is not configured"
     exit 1
 fi
 
 if [[ "$PROJECT_DIR" =~ [^a-zA-Z0-9_-] ]]; then
-    echo "❌ LỖI: Tên project_dir không hợp lệ!"
+    echo "❌ ERROR: invalid project_dir name"
     exit 1
 fi
 
 if [ -n "$FOLDER_WP" ] && [[ "$FOLDER_WP" =~ [^a-zA-Z0-9_-] ]]; then
-    echo "❌ LỖI: Tên folder_wp không hợp lệ!"
+    echo "❌ ERROR: invalid folder_wp name"
     exit 1
 fi
 
@@ -50,21 +60,21 @@ else
 fi
 
 THEME_NAME=$(jq -r 'if .theme_name and .theme_name != "" then .theme_name else "original-theme" end' deploy-config.json)
-echo "🎨 Tên Theme local: $THEME_NAME (triển khai vào mục: $PROJECT_DIR)"
+echo "🎨 Local theme: $THEME_NAME (deployed to: $PROJECT_DIR)"
 
-# Xác nhận theme đã được build đúng theo project_dir
+# The theme must have been built for this project.
 if [ -d "$SOURCE_WP_DIR/wp-content/themes/$THEME_NAME" ]; then
-    echo "✅ Theme build khớp project_dir: $THEME_NAME"
+    echo "✅ Theme build found: $THEME_NAME"
 else
-    echo "❌ LỖI: Không tìm thấy theme [$THEME_NAME] trong $SOURCE_WP_DIR/wp-content/themes/"
-    echo "   Danh sách themes hiện có:"
-    ls -la "$SOURCE_WP_DIR/wp-content/themes/" 2>/dev/null || echo "   (thư mục không tồn tại)"
+    echo "❌ ERROR: theme [$THEME_NAME] not found in $SOURCE_WP_DIR/wp-content/themes/"
+    echo "   Available themes:"
+    ls -la "$SOURCE_WP_DIR/wp-content/themes/" 2>/dev/null || echo "   (folder does not exist)"
     exit 1
 fi
 
-# ── Đọc credentials (Node.js xử lý multiline private_key an toàn) ──
+# ── Credentials (Node.js parses a multiline private_key safely) ──
 if [ -z "$SERVER_SECRET_JSON" ]; then
-    echo "❌ LỖI: Không tìm thấy biến SERVER_SECRET_JSON (Secret trên Github)."
+    echo "❌ ERROR: SERVER_SECRET_JSON is not set (GitHub secret)."
     exit 1
 fi
 
@@ -75,8 +85,7 @@ let config;
 try {
     config = JSON.parse(raw);
 } catch (e1) {
-    // GitHub Secrets giữ nguyên ký tự xuống dòng thật trong private_key
-    // → Tự động escape newline bên trong giá trị private_key để JSON hợp lệ
+    // GitHub secrets keep real line breaks inside private_key: escape them so the JSON parses.
     try {
         const fixed = raw.replace(
             /("private_key"\s*:\s*")([\s\S]*?)("\s*[,}])/,
@@ -84,12 +93,12 @@ try {
         );
         config = JSON.parse(fixed);
     } catch (e2) {
-        console.error("❌ JSON trong SECRET không hợp lệ:", e2.message);
+        console.error("❌ Invalid JSON in the server secret:", e2.message);
         process.exit(1);
     }
 }
 
-// Ghi cấu hình ra file tạm cho Bash source
+// Write the settings to a temporary file that Bash sources.
 const q = (v) => String(v || "").replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
 const lines = [
     "SSH_HOST=\"" + q(config.host) + "\"",
@@ -101,10 +110,14 @@ const lines = [
 ];
 fs.writeFileSync("/tmp/_ssh_config.sh", lines.join("\n") + "\n");
 
-// Ghi private key ra file riêng (giữ nguyên format đúng chuẩn OpenSSH)
+// Write the private key to its own file (OpenSSH format).
 const key = (config.private_key || "").trimEnd() + "\n";
 fs.writeFileSync("/tmp/deploy_rsa", key, { mode: 0o600 });
-' || { echo "❌ LỖI: Không thể phân tích SERVER_SECRET_JSON"; exit 1; }
+
+// Optional host key pinning: "known_hosts" in the server secret, or the SSH_KNOWN_HOSTS secret.
+const knownHosts = String(config.known_hosts || process.env.SSH_KNOWN_HOSTS || "").trim();
+if (knownHosts) fs.writeFileSync("/tmp/_known_hosts", knownHosts + "\n", { mode: 0o600 });
+' || { echo "❌ ERROR: cannot parse SERVER_SECRET_JSON"; exit 1; }
 
 source /tmp/_ssh_config.sh
 rm -f /tmp/_ssh_config.sh
@@ -116,19 +129,39 @@ else
 fi
 
 if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ ! -s /tmp/deploy_rsa ]; then
-    echo "❌ LỖI: Thông tin SSH host/user/private_key trong Secret không đủ."
+    echo "❌ ERROR: SSH host/user/private_key missing from the server secret."
     exit 1
 fi
 
-# Thiết lập SSH Key
+# SSH key
 export SSH_KEY_FILE="/tmp/deploy_rsa"
 chmod 600 "$SSH_KEY_FILE"
 
-SSH_CMD="ssh -o StrictHostKeyChecking=no -p $SSH_PORT -i $SSH_KEY_FILE $SSH_USER@$SSH_HOST"
-SCP_CMD="scp -o StrictHostKeyChecking=no -P $SSH_PORT -i $SSH_KEY_FILE"
-RSYNC_CMD="rsync -avz --delete -e \"ssh -o StrictHostKeyChecking=no -p $SSH_PORT -i $SSH_KEY_FILE\""
+if [ -s /tmp/_known_hosts ]; then
+    HOST_KEY_OPTS="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/_known_hosts"
+    echo "🔑 Host key: verified against the configured known_hosts."
+else
+    HOST_KEY_OPTS="-o StrictHostKeyChecking=no"
+    echo "⚠️ WARNING: no known_hosts configured, so the server host key is not verified."
+    echo "   Add \"known_hosts\" to the server secret (or an SSH_KNOWN_HOSTS secret) to enable verification."
+fi
 
-# Xác định remoteMetaDir
+SSH_CMD="ssh $HOST_KEY_OPTS -p $SSH_PORT -i $SSH_KEY_FILE $SSH_USER@$SSH_HOST"
+SCP_CMD="scp $HOST_KEY_OPTS -P $SSH_PORT -i $SSH_KEY_FILE"
+RSYNC_SSH="ssh $HOST_KEY_OPTS -p $SSH_PORT -i $SSH_KEY_FILE"
+RSYNC_DRY=()
+[ "$DRY_RUN" = true ] && RSYNC_DRY=(--dry-run --itemize-changes)
+# Mailform Pro runtime data on the server is never deleted or overwritten by a deploy
+# (excluded paths are also protected from --delete).
+RSYNC_DATA_EXCLUDES=(--exclude='mailformpro/data/' --exclude='iplogs/*.dat.cgi')
+# Runtime folders some plugins write into (captcha images, caches, logs) are kept on the server.
+RSYNC_PLUGIN_PROTECT=(--filter='P tmp/' --filter='P cache/' --filter='P logs/' --filter='P uploads/' --filter='P backups/')
+
+# CGI scripts with CRLF line endings fail on the server (500). Normalise the build output.
+CONVERTED=$(node "$MFP_TOOL" normalize "$SOURCE_FOLDER" | wc -l)
+if [ "$CONVERTED" -gt 0 ]; then echo "🔧 Converted $CONVERTED CGI/Perl file(s) to LF line endings."; fi
+
+# Remote meta folder
 if [ -n "$FTP_GIT" ]; then
     REMOTE_META_DIR="$FTP_GIT/.deploy/$PROJECT_DIR"
 else
@@ -136,133 +169,160 @@ else
 fi
 
 echo ""
-echo "📋 Cấu hình SSH Pipeline:"
+echo "📋 SSH pipeline:"
 echo "   • Server: $SSH_HOST:$SSH_PORT"
-echo "   • Thư mục đích (Root): $TARGET_DIR"
+echo "   • Target (root): $TARGET_DIR"
 if [ -n "$FOLDER_WP" ]; then
-    echo "   • Thư mục WordPress: $TARGET_WP_DIR ($PROJECT_DIR/$FOLDER_WP)"
+    echo "   • WordPress folder: $TARGET_WP_DIR ($PROJECT_DIR/$FOLDER_WP)"
 fi
-echo "   • Thư mục Meta: $REMOTE_META_DIR"
+echo "   • Meta folder: $REMOTE_META_DIR"
+[ "$DRY_RUN" = true ] && echo "   • DRY RUN: nothing is written to the server"
 
 IS_FIRST_DEPLOY=false
 
-# 🛡️ LỚP 2: KIỂM TRA MÃ CHỦ QUYỀN REPO LOCK
-echo "🔗 Đang kết nối kiểm tra server..."
+# 🛡️ Ownership lock: never deploy over a folder that belongs to another repository.
+echo "🔗 Checking the server..."
 if $SSH_CMD "[ -d \"$TARGET_DIR\" ]"; then
-    # Thư mục đích TỒN TẠI -> Bắt buộc check Repo_lock
     LOCK_CONTENT=$($SSH_CMD "cat \"$REMOTE_META_DIR/.repo_lock\" 2>/dev/null || cat \"$TARGET_DIR/.deploy/.repo_lock\" 2>/dev/null || true")
-    
+
     if [ -z "$LOCK_CONTENT" ]; then
-        echo "❌ CẢNH BÁO: Thư mục [$TARGET_DIR] ĐÃ TỒN TẠI trên server nhưng KHÔNG có .repo_lock!"
-        echo "   👉 CÓ THỂ ĐÃ TRÙNG PROJECT. VUI LÒNG HỦY DEPLOY ĐỂ QUẢN LÍ RỦI RO!"
+        echo "❌ ABORTED: [$TARGET_DIR] already exists on the server but has no .repo_lock."
+        echo "   👉 It may belong to another project. Check the server before deploying."
         exit 1
     fi
-    
+
     EXPECTED_LOCK="$GITHUB_REPO:$ENVIRONMENT"
     if [ "$LOCK_CONTENT" != "$EXPECTED_LOCK" ] && [ "$LOCK_CONTENT" != "$GITHUB_REPO" ]; then
-        echo "❌ CẢNH BÁO BẢO MẬT: Thư mục [$PROJECT_DIR] thuộc về [$LOCK_CONTENT]. Hiện tại: [$EXPECTED_LOCK]. HỦY DEPLOY TRÁNH GHI ĐÈ!"
+        echo "❌ ABORTED: [$PROJECT_DIR] belongs to [$LOCK_CONTENT], this deploy is [$EXPECTED_LOCK]. Nothing was overwritten."
         exit 1
     fi
-    echo "✅ Khớp mã chủ quyền (.repo_lock) — an toàn truy xuất."
+    echo "✅ .repo_lock matches."
 else
-    echo "ℹ️ Thư mục đích chưa tồn tại — Kích hoạt Tiến trình First Deploy Siêu tốc."
+    echo "ℹ️ Target folder does not exist yet: first deploy."
     IS_FIRST_DEPLOY=true
 fi
 
+if [ "$DRY_RUN" = true ] && [ "$IS_FIRST_DEPLOY" = true ]; then
+    echo "ℹ️ DRY RUN: the first deploy would upload the whole $SOURCE_FOLDER folder. Nothing was written."
+    rm -f "$SSH_KEY_FILE" /tmp/_known_hosts
+    exit 0
+fi
 
 # ==========================================
-# CHẾ ĐỘ 1: LẦN ĐẦU TẢI LÊN (SCP ZIP + SHELL UNZIP NỘI BỘ)
+# MODE 1: FIRST DEPLOY (zip + scp + unzip on the server)
 # ==========================================
 if [ "$IS_FIRST_DEPLOY" = true ]; then
     echo ""
-    echo "━━━ LẦN ĐẦU: ĐÓNG GÓI ZIP, BẮN SCP VÀ RÃ NÉN VỚI CPU UNIX HỎA TỐC ━━━"
-    
-    # Dọn theme rác từ cache (chỉ giữ THEME_NAME + twenty* mặc định)
+    echo "━━━ FIRST DEPLOY: zip, upload and extract on the server ━━━"
+
+    # Drop cached themes (keep only THEME_NAME and the default twenty* themes).
     THEMES_DIR="$SOURCE_WP_DIR/wp-content/themes"
     if [ -d "$THEMES_DIR" ]; then
         for dir in "$THEMES_DIR"/*/; do
             [ ! -d "$dir" ] && continue
             dname=$(basename "$dir")
             case "$dname" in twenty*|"$THEME_NAME") continue ;; esac
-            echo "🧹 Xóa theme rác từ cache: $dname"
+            echo "🧹 Removing cached theme: $dname"
             rm -rf "$dir"
         done
     fi
 
-    echo "📦 1. Đang nén toàn bộ thư mục Public..."
+    echo "📦 1. Zipping the public folder..."
     ( cd "$SOURCE_FOLDER" && zip -r /tmp/_deploy.zip . -x ".*" > /dev/null )
-    
-    echo "🔒 2. Khởi tạo Base Dir & lưu mã khoá Repo..."
+
+    echo "🔒 2. Creating the target folder and the repository lock..."
     $SSH_CMD "mkdir -p \"$TARGET_DIR\" \"$REMOTE_META_DIR\""
     echo "$GITHUB_REPO:$ENVIRONMENT" > /tmp/.repo_lock
     $SCP_CMD /tmp/.repo_lock "$SSH_USER@$SSH_HOST:$REMOTE_META_DIR/.repo_lock"
-    
-    echo "⬆️ 3. SCP Truyền File Zip (~20MB nhảy cóc 1 lần duy nhất)..."
+
+    echo "⬆️ 3. Uploading the zip..."
     $SCP_CMD /tmp/_deploy.zip "$SSH_USER@$SSH_HOST:$TARGET_DIR/_deploy.zip"
-    
-    echo "🔨 4. Điều binh Command Native xả nén ngay trên Chip Máy chủ..."
+
+    echo "🔨 4. Extracting on the server..."
     $SSH_CMD "cd \"$TARGET_DIR\" && unzip -o _deploy.zip > /dev/null && rm _deploy.zip"
-    echo "✅ Toàn trình First Upload thành công chớp nhoáng!"
+    echo "✅ First upload complete."
 
 # ==========================================
-# CHẾ ĐỘ 2: LẦN CẬP NHẬT KẾ TIẾP (GIẢI THUẬT RSYNC DIFFERENCE)
+# MODE 2: INCREMENTAL DEPLOY (rsync)
 # ==========================================
 else
     echo ""
-    echo "━━━ LẦN CẬP NHẬT (INCREMENTAL): TÌM FILE DỊ BẢN GỬI BẰNG RSYNC ━━━"
-    
+    echo "━━━ INCREMENTAL DEPLOY: rsync changed files ━━━"
+
     LOCAL_THEME="$SOURCE_WP_DIR/wp-content/themes/$THEME_NAME/"
     REMOTE_THEME="$TARGET_WP_DIR/wp-content/themes/$THEME_NAME/"
-    
+
     if [ ! -d "$LOCAL_THEME" ]; then
-         echo "❌ LỖI: Thư mục theme local ($LOCAL_THEME) không tồn tại. Build có thể đã thất bại."
+         echo "❌ ERROR: local theme folder ($LOCAL_THEME) does not exist. The build may have failed."
          exit 1
     fi
-    
-    echo "⬆️ Rsync --Delete: [$THEME_NAME] → server..."
-    # Đảm bảo thư mục theme đích trên server luôn tồn tại trước khi rsync
-    $SSH_CMD "mkdir -p \"$REMOTE_THEME\""
-    # Lệnh --delete chỉ áp dụng trong Theme. WP Core không bị ảnh hưởng.
-    eval "$RSYNC_CMD \"$LOCAL_THEME\" \"$SSH_USER@$SSH_HOST:$REMOTE_THEME\""
-    echo "✅ Rsync Theme hoàn tất!"
 
-    # ── Rsync Plugins (không dùng --delete để giữ an toàn plugin trên server) ──
+    echo "⬆️ Rsync --delete: [$THEME_NAME] → server (Mailform Pro data is preserved)..."
+    [ "$DRY_RUN" = true ] || $SSH_CMD "mkdir -p \"$REMOTE_THEME\""
+    # --delete applies inside the theme only. WordPress core is never touched.
+    rsync -avz --delete "${RSYNC_DRY[@]}" "${RSYNC_DATA_EXCLUDES[@]}" -e "$RSYNC_SSH" "$LOCAL_THEME" "$SSH_USER@$SSH_HOST:$REMOTE_THEME"
+    # Seed Mailform Pro data files that do not exist on the server yet (form added later).
+    rsync -avz --ignore-existing "${RSYNC_DRY[@]}" --include='*/' --include='mailformpro/data/***' --include='iplogs/*.dat.cgi' --exclude='*' \
+        -e "$RSYNC_SSH" "$LOCAL_THEME" "$SSH_USER@$SSH_HOST:$REMOTE_THEME"
+    echo "✅ Theme rsync complete."
+
+    # ── Plugins: each plugin managed by this repository is mirrored with --delete inside its own
+    #    folder. Plugins that exist only on the server are never touched.
     LOCAL_PLUGINS="$SOURCE_WP_DIR/wp-content/plugins/"
     REMOTE_PLUGINS="$TARGET_WP_DIR/wp-content/plugins/"
-    RSYNC_PLUGINS_CMD="rsync -avz -e \"ssh -o StrictHostKeyChecking=no -p $SSH_PORT -i $SSH_KEY_FILE\""
 
     if [ -d "$LOCAL_PLUGINS" ] && [ "$(ls -A "$LOCAL_PLUGINS" 2>/dev/null)" ]; then
-        $SSH_CMD "mkdir -p \"$REMOTE_PLUGINS\""
-        echo "⬆️ Rsync Plugins → server... (không xóa plugin server)"
-        eval "$RSYNC_PLUGINS_CMD \"$LOCAL_PLUGINS\" \"$SSH_USER@$SSH_HOST:$REMOTE_PLUGINS\""
-        echo "✅ Rsync Plugins hoàn tất!"
+        [ "$DRY_RUN" = true ] || $SSH_CMD "mkdir -p \"$REMOTE_PLUGINS\""
+        echo "⬆️ Rsync plugins → server (plugins that exist only on the server are kept)..."
+        for plugin in "$LOCAL_PLUGINS"*; do
+            name=$(basename "$plugin")
+            if [ -d "$plugin" ]; then
+                rsync -avz --delete "${RSYNC_DRY[@]}" "${RSYNC_PLUGIN_PROTECT[@]}" -e "$RSYNC_SSH" "$plugin/" "$SSH_USER@$SSH_HOST:$REMOTE_PLUGINS$name/"
+            else
+                rsync -avz "${RSYNC_DRY[@]}" -e "$RSYNC_SSH" "$plugin" "$SSH_USER@$SSH_HOST:$REMOTE_PLUGINS$name"
+            fi
+        done
+        echo "✅ Plugin rsync complete."
     fi
 fi
 
+if [ "$DRY_RUN" = true ]; then
+    echo ""
+    echo "ℹ️ DRY RUN finished: the lists above show what would change. Nothing was written."
+    rm -f "$SSH_KEY_FILE" /tmp/_known_hosts
+    exit 0
+fi
+
 # ==========================================
-# ĐỒNG BỘ ROOT BRIDGE FILES (index.php & .htaccess KÈM BASIC AUTH)
+# ROOT BRIDGE FILES (index.php and .htaccess with optional Basic Auth)
 # ==========================================
 echo ""
-echo "📝 Đồng bộ root bridge files (index.php & .htaccess)..."
+echo "📝 Syncing root bridge files (index.php and .htaccess)..."
 
-# 1. Đồng bộ root index.php (chuẩn WordPress bridge)
+# 1. Root index.php (WordPress bridge)
 if [ -f "$SOURCE_FOLDER/index.php" ]; then
     $SCP_CMD "$SOURCE_FOLDER/index.php" "$SSH_USER@$SSH_HOST:$TARGET_DIR/index.php"
     $SSH_CMD "chmod 644 \"$TARGET_DIR/index.php\""
-    echo "✅ Đã đồng bộ root index.php chuẩn WordPress tại $TARGET_DIR/index.php"
+    echo "✅ Root index.php synced to $TARGET_DIR/index.php"
 fi
 
-# 2. Xây dựng và đồng bộ .htaccess root chuẩn WordPress (kèm Basic Auth nếu có)
-WP_ROOT_RULES="# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\nRewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\nRewriteRule ^index\\.php$ - [L]\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteCond %{REQUEST_FILENAME} !-d\nRewriteRule . index.php [L]\n</IfModule>\n# END WordPress\n"
+# 2. Root .htaccess: only the J-Line (Basic Auth) and WordPress sections are replaced.
+#    Rules added on the server (SiteGuard, redirects, cache) are kept.
+printf '%s\n' "# BEGIN WordPress" "<IfModule mod_rewrite.c>" "RewriteEngine On" \
+    "RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]" "RewriteRule ^index\\.php$ - [L]" \
+    "RewriteCond %{REQUEST_FILENAME} !-f" "RewriteCond %{REQUEST_FILENAME} !-d" "RewriteRule . index.php [L]" \
+    "</IfModule>" "# END WordPress" > /tmp/_wp_rules
+: > /tmp/_auth_block
 
-HTACCESS_AUTH=""
 if [ -n "$BASIC_AUTH_USER" ] && [ -n "$BASIC_AUTH_PASS" ]; then
-    echo "🔐 Cấu hình Basic Auth ($BASIC_AUTH_USER)..."
-    node -e "const fs=require('fs'); const crypt=require('apache-crypt'); fs.writeFileSync('/tmp/.htpasswd', '$BASIC_AUTH_USER:' + crypt('$BASIC_AUTH_PASS'));"
+    echo "🔐 Configuring Basic Auth ($BASIC_AUTH_USER)..."
+    # Credentials are passed through the environment, never inside the script text.
+    BA_USER="$BASIC_AUTH_USER" BA_PASS="$BASIC_AUTH_PASS" node -e "const fs=require('fs'); const crypt=require('apache-crypt'); fs.writeFileSync('/tmp/.htpasswd', process.env.BA_USER + ':' + crypt(process.env.BA_PASS) + '\n');"
     $SCP_CMD /tmp/.htpasswd "$SSH_USER@$SSH_HOST:$TARGET_DIR/.htpasswd"
     $SSH_CMD "chmod 644 \"$TARGET_DIR/.htpasswd\""
+    rm -f /tmp/.htpasswd
 
-    # Tự động lấy đường dẫn tuyệt đối chuẩn xác 100% của TARGET_DIR trên server
+    # Resolve the absolute TARGET_DIR path on the server.
     REMOTE_ABS_TARGET=$($SSH_CMD "cd \"$TARGET_DIR\" 2>/dev/null && pwd")
     if [ -n "$REMOTE_ABS_TARGET" ]; then
         AUTH_FILE_PATH="$REMOTE_ABS_TARGET/.htpasswd"
@@ -278,45 +338,76 @@ if [ -n "$BASIC_AUTH_USER" ] && [ -n "$BASIC_AUTH_PASS" ]; then
         AUTH_FILE_PATH="$TARGET_DIR/.htpasswd"
     fi
 
-    HTACCESS_AUTH="# === Basic Auth ===\nAuthType Basic\nAuthName \"Restricted Area\"\nAuthUserFile $AUTH_FILE_PATH\nRequire valid-user\n# ==================\n\n"
+    printf '%s\n' "AuthType Basic" "AuthName \"Restricted Area\"" "AuthUserFile $AUTH_FILE_PATH" "Require valid-user" > /tmp/_auth_block
 fi
 
-SERVER_HTACCESS="${HTACCESS_AUTH}${WP_ROOT_RULES}"
-echo -e "$SERVER_HTACCESS" > /tmp/_server_htaccess
-$SCP_CMD /tmp/_server_htaccess "$SSH_USER@$SSH_HOST:$TARGET_DIR/.htaccess"
-$SSH_CMD "chmod 644 \"$TARGET_DIR/.htaccess\""
-rm -f /tmp/_server_htaccess
-echo "✅ Đã đồng bộ root .htaccess (kèm Basic Auth nếu có) tại $TARGET_DIR/.htaccess"
+$SSH_CMD "cat \"$TARGET_DIR/.htaccess\" 2>/dev/null || true" > /tmp/_server_htaccess_old
+node "$HTACCESS_TOOL" /tmp/_server_htaccess_old /tmp/_auth_block /tmp/_wp_rules > /tmp/_server_htaccess
+if cmp -s /tmp/_server_htaccess_old /tmp/_server_htaccess; then
+    echo "✅ Root .htaccess already up to date."
+else
+    $SCP_CMD /tmp/_server_htaccess "$SSH_USER@$SSH_HOST:$TARGET_DIR/.htaccess"
+    $SSH_CMD "chmod 644 \"$TARGET_DIR/.htaccess\""
+    echo "✅ Root .htaccess updated (server rules outside the managed sections were kept)."
+fi
+rm -f /tmp/_server_htaccess /tmp/_server_htaccess_old /tmp/_auth_block /tmp/_wp_rules
 
 
 # ==========================================
-# CẤU HÌNH PHÂN QUYỀN CHO MAILFORM PRO (CGI) NẾU CÓ
+# MAILFORM PRO (CGI): permissions and interpreter check
 # ==========================================
 echo ""
-echo "--- Set permissions for Mailform Pro (CGI) ---"
-$SSH_CMD "
-    find \"$TARGET_DIR\" -type d -name 'mailformpro' -not -path \"*/wp-admin/*\" -not -path \"*/wp-includes/*\" 2>/dev/null | while read mfp_dir; do
-        chmod -f 755 \"\$mfp_dir\" || true
-        chmod -f 777 \"\$mfp_dir/data\" || true
-        chmod -f 755 \"\$mfp_dir/mailformpro.cgi\" || true
-        
-        parent_dir=\$(dirname \"\$mfp_dir\")
-        if [ -d \"\$parent_dir/iplogs\" ]; then
-            chmod -f 755 \"\$parent_dir/iplogs\" || true
-            chmod -f 755 \"\$parent_dir/iplogs/iplogs.cgi\" || true
-            chmod -f 777 \"\$parent_dir/iplogs/iplogs.dat.cgi\" || true
+echo "--- Mailform Pro permissions (mode: $MFP_MODE) ---"
+LOCAL_THEME_DIR="$SOURCE_WP_DIR/wp-content/themes/$THEME_NAME"
+REMOTE_THEME_DIR="$TARGET_WP_DIR/wp-content/themes/$THEME_NAME"
+node "$MFP_TOOL" plan "$LOCAL_THEME_DIR" "$MFP_MODE" > /tmp/_mfp_plan
+if [ -s /tmp/_mfp_plan ]; then
+    # Apply the plan on the server, then read the modes back and compare.
+    awk -v base="$REMOTE_THEME_DIR" '{ printf "chmod %s \"%s/%s\"\n", $1, base, substr($0, index($0, " ") + 1) }' /tmp/_mfp_plan > /tmp/_mfp_chmod.sh
+    awk -v base="$REMOTE_THEME_DIR" '{ printf "stat -c \"%%a %%n\" \"%s/%s\"\n", base, substr($0, index($0, " ") + 1) }' /tmp/_mfp_plan > /tmp/_mfp_stat.sh
+    $SSH_CMD "sh -s" < /tmp/_mfp_chmod.sh || true
+    $SSH_CMD "sh -s" < /tmp/_mfp_stat.sh > /tmp/_mfp_actual 2>/dev/null || true
+    declare -A ACTUAL_MODE=()
+    while read -r actual_mode actual_path; do
+        ACTUAL_MODE["$actual_path"]="$actual_mode"
+    done < /tmp/_mfp_actual
+    MISMATCH=0
+    while read -r mode rel; do
+        actual="${ACTUAL_MODE["$REMOTE_THEME_DIR/$rel"]}"
+        if [ "$actual" != "$mode" ]; then
+            echo "   ❌ $rel: expected $mode, found ${actual:-missing}"
+            MISMATCH=$((MISMATCH + 1))
+        fi
+    done < /tmp/_mfp_plan
+    TOTAL=$(wc -l < /tmp/_mfp_plan)
+    if [ "$MISMATCH" -gt 0 ]; then
+        echo "❌ Mailform Pro permissions: $MISMATCH of $TOTAL path(s) differ. Fix them on the server, or set mailformpro_permissions in deploy-config.json."
+        DEPLOY_FAILED=1
+    else
+        echo "✅ Mailform Pro permissions verified ($TOTAL paths)."
+    fi
+    # The CGI interpreter named on the first line must exist on the server.
+    node "$MFP_TOOL" interpreters "$LOCAL_THEME_DIR" | while read -r interpreter rel; do
+        if $SSH_CMD "[ -x \"$interpreter\" ]" < /dev/null; then
+            echo "✅ $rel: interpreter $interpreter found."
+        else
+            echo "⚠️ WARNING: $rel starts with #!$interpreter, which does not exist on the server (the form will answer 500)."
         fi
     done
-" 2>/dev/null || true
-echo "✅ Permissions checked and applied."
+    rm -f /tmp/_mfp_chmod.sh /tmp/_mfp_stat.sh /tmp/_mfp_actual
+else
+    echo "ℹ️ Mailform Pro is not used in this theme."
+fi
+rm -f /tmp/_mfp_plan
 echo ""
 
-# Lưu lại thông số bảo mật lần cuối cho lần Deploy tiếp
+# Record the deployed commit for the next deploy.
 COMMIT_SHA=$(git rev-parse HEAD)
 echo "$COMMIT_SHA" > /tmp/.last_deploy_sha
 $SSH_CMD "mkdir -p \"$REMOTE_META_DIR\""
 $SCP_CMD /tmp/.last_deploy_sha "$SSH_USER@$SSH_HOST:$REMOTE_META_DIR/.last_deploy_sha"
-echo "📌 Đã thả thẻ bài nhận diện Commit SHA: ${COMMIT_SHA:0:7}"
+echo "📌 Deployed commit: ${COMMIT_SHA:0:7}"
 
-rm -f "$SSH_KEY_FILE"
-echo "🔌 Ru ngủ kết nối SSH. Rút quân."
+rm -f "$SSH_KEY_FILE" /tmp/_known_hosts
+echo "🔌 SSH session closed."
+if [ "${DEPLOY_FAILED:-0}" = 1 ]; then exit 1; fi

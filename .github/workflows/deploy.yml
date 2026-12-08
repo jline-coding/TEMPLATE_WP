@@ -1,10 +1,10 @@
 # ═══════════════════════════════════════════════════════════════
-#  Deploy Workflow — FTP Deploy
+#  Deploy Workflow — FTP / SSH Deploy
 #
 #  Triggers:
-#    push master  → production config → FTP deploy
-#    push staging → test config       → FTP deploy
-#    workflow_dispatch → chọn environment thủ công
+#    push master  → production config → deploy
+#    push staging → test config       → deploy
+#    workflow_dispatch → choose the environment manually
 # ═══════════════════════════════════════════════════════════════
 
 name: Deploy
@@ -15,12 +15,16 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: 'Chọn môi trường deploy'
+        description: 'Deploy environment'
         type: choice
         options:
           - production
           - test
         default: test
+      dry_run:
+        description: 'SSH only: list what would change on the server without writing anything'
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-${{ github.ref }}
@@ -30,16 +34,16 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: 📥 Kéo Source Code
+      - name: 📥 Checkout
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
           lfs: true
 
       # ─────────────────────────────────────────────────
-      # Xác định môi trường
+      # Environment
       # ─────────────────────────────────────────────────
-      - name: 🔍 Xác định môi trường
+      - name: 🔍 Resolve the environment
         run: |
           ENVIRONMENT=""
 
@@ -55,16 +59,16 @@ jobs:
           fi
 
           if [[ -z "$ENVIRONMENT" ]]; then
-            echo "⚠️ Không xác định được môi trường — bỏ qua."
+            echo "⚠️ No environment for this ref — skipping."
             exit 0
           fi
 
-          # Đọc config từ deploy-config.json
+          # Read deploy-config.json
           DEPLOY_METHOD=$(jq -r ".${ENVIRONMENT}.deploy_method // \"ssh\"" deploy-config.json)
           SERVER_NAME=$(jq -r ".${ENVIRONMENT}.server // empty" deploy-config.json | tr 'a-z' 'A-Z')
           BUILD_CMD=$(jq -r '.build_command // "npm run build"' deploy-config.json)
 
-          # Kích hoạt trạng thái dựa vào deploy_method
+          # Enable the steps for the deploy_method
           if [[ "$DEPLOY_METHOD" == "ssh" ]]; then
             echo "SHOULD_SSH=true" >> $GITHUB_ENV
           elif [[ "$DEPLOY_METHOD" == "ftp" ]]; then
@@ -72,7 +76,7 @@ jobs:
           elif [[ "$DEPLOY_METHOD" == "zip" ]]; then
             echo "SHOULD_ZIP=true" >> $GITHUB_ENV
           else
-            echo "⚠️ Phương thức chưa xác định. Chuyển hướng mặc định về SSH."
+            echo "⚠️ Unknown deploy_method. Falling back to SSH."
             echo "SHOULD_SSH=true" >> $GITHUB_ENV
           fi
 
@@ -83,25 +87,25 @@ jobs:
           echo ""
           echo "╔══════════════════════════════════════════════╗"
           printf "║   🚀 Pipeline Deploy [%-24s]║\n" "$ENVIRONMENT"
-          printf "║   Phương thức: %-30s║\n" "$DEPLOY_METHOD"
+          printf "║   Method: %-35s║\n" "$DEPLOY_METHOD"
           printf "║   Server: %-35s║\n" "$SERVER_NAME"
           echo "╚══════════════════════════════════════════════╝"
 
       # ─────────────────────────────────────────────────
       # Build
       # ─────────────────────────────────────────────────
-      - name: ⚙️ Cài đặt Node.js
+      - name: ⚙️ Set up Node.js
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         uses: actions/setup-node@v5
         with:
           node-version: '24.22.1'
           cache: 'npm'
 
-      - name: 📦 Cài đặt dependencies
+      - name: 📦 Install dependencies
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         run: npm ci
 
-      - name: 🧪 Kiểm tra template
+      - name: 🧪 Test the template
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         run: |
           php --version
@@ -114,7 +118,7 @@ jobs:
           path: public
           key: wp-public-v2-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
 
-      - name: 🔨 Build dự án
+      - name: 🔨 Build
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         run: ${{ env.BUILD_CMD }}
         env:
@@ -123,15 +127,19 @@ jobs:
       # ─────────────────────────────────────────────────
       # ZIP Mode
       # ─────────────────────────────────────────────────
-      - name: ℹ️ Chế độ ZIP (Chỉ tạo bản Build)
+      - name: ℹ️ ZIP mode (build only)
         if: env.SHOULD_ZIP == 'true'
-        run: echo "Chế độ ZIP không cần đẩy file qua mạng. Hãy tạo Tag để Release code nhé!"
+        run: echo "ZIP mode does not upload anything. Create a tag to build a release."
 
       # ─────────────────────────────────────────────────
-      # Deploy Scripts Options (dependencies đã được khóa trong package-lock.json)
+      # FTP deploy (dependencies are locked in package-lock.json)
       # ─────────────────────────────────────────────────
-      - name: 🚀 Triển khai qua FTP
-        if: env.SHOULD_FTP == 'true'
+      - name: ℹ️ Dry run is not available for FTP
+        if: env.SHOULD_FTP == 'true' && inputs.dry_run
+        run: echo "Dry run only supports SSH deploys. Nothing was uploaded; run again without dry run to deploy over FTP."
+
+      - name: 🚀 Deploy (FTP)
+        if: env.SHOULD_FTP == 'true' && !inputs.dry_run
         run: node .github/scripts/deploy-ftp.cjs
         env:
           DEPLOY_ENV: ${{ env.ENVIRONMENT }}
@@ -141,10 +149,12 @@ jobs:
       # ─────────────────────────────────────────────────
       # SSH Deploy
       # ─────────────────────────────────────────────────
-      - name: 🚀 Triển khai qua SSH/Rsync
+      - name: 🚀 Deploy (SSH/rsync)
         if: env.SHOULD_SSH == 'true'
         run: bash .github/scripts/deploy-ssh.sh
         env:
           DEPLOY_ENV: ${{ env.ENVIRONMENT }}
+          DEPLOY_DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
           GITHUB_REPO: ${{ github.repository }}
           SERVER_SECRET_JSON: ${{ secrets[format('{0}_CONFIG', env.SERVER_NAME)] }}

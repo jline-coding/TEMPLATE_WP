@@ -284,7 +284,7 @@ export function installExtension(options = {}) {
   }
 
   if (installedClis.length > 0 && !quiet) {
-    console.log(`[Extension Installer] ✓ Đã cài đặt Extension "jline.jline-workbench-tools" vào: ${installedClis.join(', ')}`);
+    console.log(`[Extension Installer] ✓ Installed extension "jline.jline-workbench-tools" into: ${installedClis.join(', ')}`);
   }
 
   // 2. Direct directory fallback into all known IDE extension directories

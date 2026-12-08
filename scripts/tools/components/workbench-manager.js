@@ -85,11 +85,15 @@ function label(file, paths) {
 }
 function findComponent(name, paths) {
     const norm = normalizeName(name);
-    return getRegistry(paths).find(
-        (item) =>
-            item.name === norm ||
-            item.name === norm + "s" ||
-            item.name.replace(/s$/, "") === norm,
+    const registry = getRegistry(paths);
+    // An exact name always wins, so "tab" never resolves to "tabs" when both exist.
+    return (
+        registry.find((item) => item.name === norm) ||
+        registry.find(
+            (item) =>
+                item.name === norm + "s" ||
+                item.name.replace(/s$/, "") === norm,
+        )
     );
 }
 
@@ -218,9 +222,9 @@ export function saveComponent(
         const source = resolveComponentFiles(srcName, paths, "client");
         const targetName = options.as ? normalizeName(options.as) : source.name;
         if (!isValidComponentName(targetName))
-            throw new Error("Tên component không hợp lệ");
+            throw new Error("Invalid component name");
         if (!source.ejsPath && !source.scssPath && !source.jsPath)
-            throw new Error(`Không tìm thấy component "${srcName}" trong src`);
+            throw new Error(`Component "${srcName}" not found in src`);
         const scssDir = getWorkbenchScssDirForCategory(source.category, paths);
         const writes = [];
         const destScss = source.scssPath
@@ -232,7 +236,7 @@ export function saveComponent(
         if (source.ejsPath) {
             let content = readFileSync(source.ejsPath, "utf8");
             if (isEmptyTemplateContent(content))
-                throw new Error(`Component "${srcName}" đang rỗng (không có nội dung bên trong), không thể lưu vào Workbench`);
+                throw new Error(`Component "${srcName}" is empty (no inner content) and cannot be saved to the Workbench`);
             if (Object.keys(source.meta).length) {
                 const meta = { ...source.meta };
                 if (destScss && meta.scss) meta.scss = basename(destScss);
@@ -254,7 +258,7 @@ export function saveComponent(
         if (destScss) {
             const scssRaw = readFileSync(source.scssPath, "utf8");
             if (!source.ejsPath && !source.jsPath && isTemplateStub(scssRaw))
-                throw new Error(`Component "${srcName}" đang rỗng, không thể lưu vào Workbench`);
+                throw new Error(`Component "${srcName}" is empty and cannot be saved to the Workbench`);
             writes.push([destScss, scssRaw]);
         }
         if (destJs) {
@@ -263,7 +267,7 @@ export function saveComponent(
                 ["common.js", "top.js"].includes(basename(source.jsPath)) &&
                 !getComponentJsRange(full, source.name)
             )
-                conflict("Không xác định được module JS trong file dùng chung");
+                conflict("Could not identify the JS module in the shared file");
             const module = sliceJsForComponent(full, source.name);
             writes.push([
                 destJs,
@@ -282,7 +286,7 @@ export function saveComponent(
                 readFileSync(file, "utf8").trim() !== content.trim()
             )
                 conflict(
-                    `File ${label(file, paths)} đã có nội dung khác. Dùng force hoặc lưu với tên mới.`,
+                    `File ${label(file, paths)} already has different content. Use force or save under a new name.`,
                 );
         }
         const index = resolve(scssDir, "_index.scss");
@@ -300,7 +304,7 @@ export function saveComponent(
             success: true,
             name: targetName,
             savedFiles: writes.map(([file]) => label(file, paths)),
-            message: `Đã lưu component "${targetName}" vào Workbench.`,
+            message: `Saved component "${targetName}" to the Workbench.`,
         };
     } catch (error) {
         return failure(error, tx);

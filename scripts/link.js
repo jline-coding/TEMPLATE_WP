@@ -69,7 +69,7 @@ function resolveProjectDir() {
 }
 const PROJECT_DIR = resolveProjectDir();
 if (typeof PROJECT_DIR !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(PROJECT_DIR)) {
-  console.error('❌ project_dir không hợp lệ. Chỉ dùng chữ, số, dấu gạch ngang và gạch dưới.');
+  console.error('❌ Invalid project_dir. Use only letters, numbers, hyphens and underscores.');
   process.exit(1);
 }
 const IS_WIN = platform() === 'win32';
@@ -81,11 +81,11 @@ dotenv.config({ path: resolve(ROOT, '.env') });
 // Detect web server directory: --www= arg > WEB_ROOT env > auto-detect
 // ─────────────────────────────────────────────
 function detectServerWww() {
-  // --www= arg ưu tiên cao nhất
+  // --www= arg has the highest priority
   const wwwArg = process.argv.find(arg => arg.startsWith('--www='));
   if (wwwArg) return wwwArg.split('=')[1];
 
-  // WEB_ROOT từ .env
+  // WEB_ROOT from .env
   if (process.env.WEB_ROOT) return process.env.WEB_ROOT;
 
   // Fallback: auto-detect theo OS
@@ -104,7 +104,7 @@ function detectServerWww() {
 }
 
 function detectProjectDomain() {
-  // PROXY_URL từ .env (tự thêm http:// nếu thiếu)
+  // PROXY_URL from .env (adds http:// if missing)
   if (process.env.PROXY_URL) {
     let url = process.env.PROXY_URL.trim();
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
@@ -122,7 +122,7 @@ const SERVER_WWW = detectServerWww();
 const PROJECT_DOMAIN = detectProjectDomain();
 const LINK_PATH = resolve(SERVER_WWW, PROJECT_DIR);
 if (dirname(LINK_PATH) !== resolve(SERVER_WWW)) {
-  console.error('❌ project_dir không hợp lệ. Chỉ dùng chữ, số, dấu gạch ngang và gạch dưới.');
+  console.error('❌ Invalid project_dir. Use only letters, numbers, hyphens and underscores.');
   process.exit(1);
 }
 
@@ -144,7 +144,7 @@ function hasWriteAccess() {
 // macOS/Linux: Auto elevate via sudo
 // ─────────────────────────────────────────────
 function elevateUnix() {
-  console.log('⚠ Không có quyền ghi. Đang tự nâng quyền qua sudo...\n');
+  console.log('⚠ No write permission. Elevating via sudo...\n');
 
   try {
     // Recheck under sudo and unlink only a symbolic link. Never remove real data.
@@ -158,16 +158,16 @@ fi
 ln -s "$1" "$2"`;
     execFileSync('sudo', ['sh', '-c', script, 'template-link', PUBLIC_DIR, LINK_PATH], { stdio: 'inherit' });
 
-    console.log(`\n✓ Symlink tạo thành công!`);
+    console.log(`\n✓ Symlink created!`);
     console.log(`  Site Domain  : ${PROJECT_DOMAIN}/`);
     if (FOLDER_WP) {
       console.log(`  WP Admin     : ${PROJECT_DOMAIN}/${FOLDER_WP}/wp-admin/`);
     }
     console.log('');
   } catch {
-    console.error('\n❌ Không thể nâng quyền. Hãy chạy thủ công:\n');
+    console.error('\n❌ Could not elevate permissions. Run manually:\n');
     console.error(`  sudo ln -s "${PUBLIC_DIR}" "${LINK_PATH}"\n`);
-    console.error('Hoặc chỉ định thư mục bạn có quyền ghi:');
+    console.error('Or specify a directory you can write to:');
     console.error(`  npm run link -- --www=/path/you/own\n`);
     process.exit(1);
   }
@@ -197,7 +197,7 @@ console.log('');
 // Check if WordPress exists
 if (!existsSync(WP_DIR)) {
   const displayWpFolder = FOLDER_WP ? `${SOURCE_FOLDER_NAME}/${FOLDER_WP}` : `${SOURCE_FOLDER_NAME}`;
-  console.log(`⚠ Thư mục ${displayWpFolder}/ chưa tồn tại. Hãy chạy "npm run wp:download" trước.\n`);
+  console.log(`⚠ Directory ${displayWpFolder}/ does not exist. Run "npm run wp:download" first.\n`);
   process.exit(1);
 }
 
@@ -208,11 +208,11 @@ if (FOLDER_WP) {
 
 // Check server directory
 if (!existsSync(SERVER_WWW)) {
-  console.error(`❌ Không tìm thấy thư mục Server: ${SERVER_WWW}`);
+  console.error(`❌ Server directory not found: ${SERVER_WWW}`);
   if (!IS_WIN) {
-    console.error(`   Tạo thư mục: sudo mkdir -p ${SERVER_WWW}`);
+    console.error(`   Create it: sudo mkdir -p ${SERVER_WWW}`);
   }
-  console.error(`   Hoặc điều chỉnh WEB_ROOT trong file .env\n`);
+  console.error(`   Or adjust WEB_ROOT in the .env file\n`);
   process.exit(1);
 }
 
@@ -221,14 +221,14 @@ let existingLink = false;
 try {
   const stats = lstatSync(LINK_PATH);
   if (!stats.isSymbolicLink()) {
-    console.error(`❌ Đường dẫn đã là file hoặc thư mục thật: ${LINK_PATH}`);
-    console.error('   Dữ liệu được giữ nguyên. Hãy chọn project_dir khác hoặc tự di chuyển dữ liệu.');
+    console.error(`❌ Path is already a real file or directory: ${LINK_PATH}`);
+    console.error('   Data left untouched. Choose another project_dir or move the data yourself.');
     process.exit(1);
   }
   existingLink = true;
   try {
     if (realpathSync(LINK_PATH) === realpathSync(PUBLIC_DIR)) {
-      console.log(`✓ Liên kết đã đúng: ${LINK_PATH} → ${PUBLIC_DIR}`);
+      console.log(`✓ Link already correct: ${LINK_PATH} → ${PUBLIC_DIR}`);
       process.exit(0);
     }
   } catch (err) {
@@ -236,7 +236,7 @@ try {
   }
 } catch (err) {
   if (err.code !== 'ENOENT') {
-    console.error('❌ Không thể kiểm tra liên kết:', err.message);
+    console.error('❌ Could not check the link:', err.message);
     process.exit(1);
   }
 }
@@ -250,10 +250,10 @@ if (!IS_WIN && !hasWriteAccess()) {
   try {
     if (existingLink) unlinkSync(LINK_PATH);
     symlinkSync(PUBLIC_DIR, LINK_PATH, IS_WIN ? 'junction' : 'dir');
-    console.log(`✓ ${IS_WIN ? 'Junction' : 'Symlink'} tạo thành công!`);
+    console.log(`✓ ${IS_WIN ? 'Junction' : 'Symlink'} created!`);
     console.log(`  Domain Server: ${PROJECT_DOMAIN}\n`);
   } catch (err) {
-    console.error('❌ Lỗi tạo liên kết:', err.message);
+    console.error('❌ Failed to create link:', err.message);
     process.exit(1);
   }
 }

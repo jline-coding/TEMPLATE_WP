@@ -17,7 +17,7 @@
  *   - Cross-platform proxy URL support
  */
 
-import { resolve, dirname, basename, extname, relative, join } from 'path';
+import { resolve, dirname, basename, extname, relative, join, isAbsolute, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import {
   readFileSync, writeFileSync, mkdirSync, existsSync,
@@ -37,12 +37,13 @@ import { createApiMiddleware } from './tools/api-middleware.js';
 import { ensureGitGuards } from './tools/git-guards.js';
 import { installExtension } from './tools/install-extension.js';
 import { WORKBENCH_DIR } from './tools/config.js';
+import { fileInside } from './tools/safety.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 // --- THEME NAMING ---
-// Đọc theme_name từ deploy-config.json. Mặc định là "original-theme" nếu không có.
+// Read theme_name from deploy-config.json. Defaults to "original-theme" when missing.
 function resolveProjectName() {
   const defaultTheme = "original-theme";
   try {
@@ -404,8 +405,8 @@ function cleanStaleCopiedFiles() {
 
 // ─────────────────────────────────────────────
 // 2. Plugin Copy (plugins/ → public/wp-content/plugins/)
-//    Chỉ quản lý plugin có trong thư mục plugins/ nguồn.
-//    Không ảnh hưởng plugin khác đã có sẵn trong output.
+//    Manages only plugins present in the plugins/ source directory.
+//    Other plugins already in the output are left untouched.
 // ─────────────────────────────────────────────
 function buildCopyPlugins(changedFile) {
   if (!existsSync(PLUGINS_SRC)) return;
@@ -439,14 +440,14 @@ function buildCopyPlugins(changedFile) {
     console.log(`[plugins] ✓ All plugins up to date`);
   }
 
-  // Clean stale plugin files (chỉ trong phạm vi plugin ta quản lý)
+  // Clean stale plugin files (only within the plugins we manage)
   cleanStalePlugins(files);
 }
 
 /**
- * Xóa file thừa trong output chỉ nếu file đó thuộc plugin
- * mà ta đang quản lý (tồn tại trong plugins/ source).
- * Không bao giờ xóa plugin do WP/user cài riêng.
+ * Delete stale output files only when they belong to a plugin
+ * we manage (present in the plugins/ source).
+ * Never delete plugins installed separately by WP or the user.
  */
 function cleanStalePlugins(srcFiles) {
   if (!existsSync(PLUGINS_DEST) || !existsSync(PLUGINS_SRC)) return;
@@ -456,7 +457,7 @@ function cleanStalePlugins(srcFiles) {
     allSrcFiles.map(f => norm(relative(PLUGINS_SRC, f)))
   );
 
-  // Chỉ quản lý các top-level entry có trong plugins/ source
+  // Manage only top-level entries present in the plugins/ source
   const managedEntries = new Set(
     readdirSync(PLUGINS_SRC).map(e => e)
   );
@@ -465,7 +466,7 @@ function cleanStalePlugins(srcFiles) {
   for (const f of destFiles) {
     const rel = norm(relative(PLUGINS_DEST, f));
     const topEntry = rel.split('/')[0];
-    // Chỉ xóa file thuộc plugin ta quản lý mà không còn trong source
+    // Delete only files of managed plugins that are no longer in the source
     if (managedEntries.has(topEntry) && !srcRelFiles.has(rel)) {
       try {
         unlinkSync(f);
@@ -478,7 +479,7 @@ function cleanStalePlugins(srcFiles) {
 
 // ─────────────────────────────────────────────
 // 2b. Dev Plugins Copy (dev_plugins/ → public/wp-content/plugins/)
-//     Plugin tự code, watch live trong dev mode.
+//     Custom-built plugins, watched live in dev mode.
 // ─────────────────────────────────────────────
 function buildCopyDevPlugins() {
   if (!existsSync(DEV_PLUGINS_SRC)) return;
@@ -572,7 +573,7 @@ async function compileScssFile(filePath) {
     if (isWatch && processed.map) {
       writeFileSync(mapPath, processed.map.toString(), 'utf8');
     } else {
-      // Khi build production (không có map), xóa file map thừa nếu còn tồn tại
+      // In production builds (no source maps), delete any leftover map file
       if (existsSync(mapPath)) {
         try { unlinkSync(mapPath); } catch {}
       }
@@ -778,7 +779,7 @@ async function fullBuild(options = {}) {
   // 2. Copy plugins to public/wp-content/plugins/
   buildCopyPlugins();
 
-  // 2b. Copy dev_plugins (custom plugins đang phát triển)
+  // 2b. Copy dev_plugins (custom plugins in development)
   buildCopyDevPlugins();
 
   // 3. Compile SCSS → CSS (parallel)
@@ -842,6 +843,8 @@ const MIME_TYPES = {
   '.ttf': 'font/ttf'
 };
 
+// Resolve a URL path to a file inside rootDir. Absolute paths, drive letters,
+// traversal and encoded tricks resolve to null instead of escaping the root.
 function createWorkbenchStaticMiddleware() {
   const wbOutDir = resolve(OUT_PUBLIC, '__workbench');
   return function workbenchStaticMiddleware(req, res, next) {
@@ -855,10 +858,8 @@ function createWorkbenchStaticMiddleware() {
     }
 
     if (rawUrl.startsWith('/__workbench/')) {
-      const relPath = rawUrl.slice('/__workbench/'.length) || 'index.html';
-      const safeRel = relPath.replace(/\.\.+/g, '');
-      const targetFile = resolve(wbOutDir, safeRel);
-      if (existsSync(targetFile) && statSync(targetFile).isFile()) {
+      const targetFile = fileInside(wbOutDir, rawUrl.slice('/__workbench/'.length) || 'index.html');
+      if (targetFile) {
         const ext = extname(targetFile).toLowerCase();
         res.statusCode = 200;
         res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
@@ -869,12 +870,8 @@ function createWorkbenchStaticMiddleware() {
     }
 
     if (rawUrl.startsWith('/assets/')) {
-      const relAsset = rawUrl.slice('/assets/'.length).replace(/\.\.+/g, '');
-      const outCandidate = resolve(OUT_ASSETS, relAsset);
-      const srcCandidate = resolve(SRC_THEME, 'assets', relAsset);
-      const fileToServe = (existsSync(outCandidate) && statSync(outCandidate).isFile())
-        ? outCandidate
-        : ((existsSync(srcCandidate) && statSync(srcCandidate).isFile()) ? srcCandidate : null);
+      const relAsset = rawUrl.slice('/assets/'.length);
+      const fileToServe = fileInside(OUT_ASSETS, relAsset) || fileInside(resolve(SRC_THEME, 'assets'), relAsset);
 
       if (fileToServe) {
         const ext = extname(fileToServe).toLowerCase();
@@ -897,7 +894,7 @@ async function startWatch() {
   const browserSync = (await import('browser-sync')).default.create();
   const net = await import('net');
 
-  // Kiểm tra port có đang sử dụng không (cả wildcard/IPv6 lẫn 127.0.0.1)
+  // Check whether the port is in use (wildcard/IPv6 and 127.0.0.1)
   function canBindPort(listenOpts) {
     return new Promise((resolve) => {
       const server = net.createServer();
@@ -913,12 +910,12 @@ async function startWatch() {
     return false;
   }
 
-  // Tìm port trống bắt đầu từ DEFAULT_PORT
+  // Find a free port starting from DEFAULT_PORT
   const DEFAULT_PORT = 6868;
   let port = DEFAULT_PORT;
   for (let i = 0; i < 20; i++) {
     if (!(await isPortInUse(port))) break;
-    console.log(`⚠️ Port ${port} đang được sử dụng, thử port ${port + 1}...`);
+    console.log(`⚠️ Port ${port} is in use, trying port ${port + 1}...`);
     port++;
   }
 
@@ -959,7 +956,11 @@ async function startWatch() {
     return true;
   }
 
+  // Serve on this machine only; pass --external (or --lan) to share on the network.
+  const isExternalAllowed = process.argv.includes('--external') || process.argv.includes('--lan');
+
   browserSync.init({
+    ...(isExternalAllowed ? {} : { listen: 'localhost' }),
     proxy: PROXY_TARGET,
     startPath: '/',
     port,
@@ -1097,11 +1098,11 @@ async function startWatch() {
     handleUnlink(filepath);
   }));
 
-  // ── Plugins (plugins/): không watch (copy 1 lần lúc build) ──
-  // Plugins bên thứ 3 chứa hàng ngàn files → chokidar không ổn định.
+  // ── Plugins (plugins/): not watched (copied once at build) ──
+  // Third-party plugins contain thousands of files → chokidar is unstable.
 
   // ── Dev Plugins (dev_plugins/): watch live ──
-  // Plugin tự code, ít file → watch an toàn.
+  // Custom plugins have few files → safe to watch.
   if (existsSync(DEV_PLUGINS_SRC)) {
     const devPluginWatcher = chokidarWatch('dev_plugins/**', {
       cwd: ROOT,
@@ -1133,7 +1134,7 @@ async function startWatch() {
       const absPath = getAbs(filepath);
       const rel = relative(DEV_PLUGINS_SRC, absPath);
       const dest = resolve(PLUGINS_DEST, rel);
-      // Chỉ xóa nếu source thực sự đã bị xóa
+      // Delete only if the source was really removed
       setTimeout(() => {
         if (!existsSync(absPath)) {
           try { unlinkSync(dest); } catch { /* ignore */ }

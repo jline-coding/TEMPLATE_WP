@@ -589,7 +589,7 @@ export async function exportSelectionToWorkbench(options = {}) {
   if (isEmptyComponentMarkup(html)) {
     return {
       success: false,
-      message: 'Component rỗng (không có nội dung bên trong), không thể thêm vào Workbench!'
+      message: 'Component is empty (no inner content) and cannot be added to the Workbench!'
     };
   }
 
@@ -598,7 +598,7 @@ export async function exportSelectionToWorkbench(options = {}) {
   if (!meta && !options.name) {
     return {
       success: false,
-      message: 'Không nhận diện được component hợp lệ từ vùng chọn!'
+      message: 'No valid component detected in the selection!'
     };
   }
   const rawTargetName = options.name ? normalizeName(options.name) : (meta?.compName || 'custom-component');
@@ -714,7 +714,7 @@ export async function exportSelectionToWorkbench(options = {}) {
       warnings,
       hasScss: !!foundScss,
       hasJs: !!foundJs,
-      message: `Đã đưa component "${targetName}" vào Workbench Showroom thành công!`
+      message: `Added component "${targetName}" to the Workbench Showroom!`
     };
   } catch (error) {
     try { tx.rollback(); }

@@ -9,3 +9,5 @@ latest-ja.zip
 .DS_Store
 Thumbs.db
  
+# Workbench snapshots (local only)
+workbench/.backup/

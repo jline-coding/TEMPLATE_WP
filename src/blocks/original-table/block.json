@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schemas.wp.org/trunk/block.json",
+  "apiVersion": 3,
+  "name": "original/table",
+  "title": "Flexible Table",
+  "category": "my-category-custom",
+  "icon": "grid-view",
+  "description": "Table with merged cells, multi-cell selection and per-cell styles.",
+  "keywords": ["table", "merge", "cell"],
+  "textdomain": "mytheme",
+  "attributes": {
+    "rows": {
+      "type": "array",
+      "default": [
+        { "cells": [
+          { "content": "", "tag": "td", "rowspan": 1, "colspan": 1, "style": {} },
+          { "content": "", "tag": "td", "rowspan": 1, "colspan": 1, "style": {} }
+        ] },
+        { "cells": [
+          { "content": "", "tag": "td", "rowspan": 1, "colspan": 1, "style": {} },
+          { "content": "", "tag": "td", "rowspan": 1, "colspan": 1, "style": {} }
+        ] }
+      ]
+    }
+  },
+  "supports": {
+    "align": ["wide", "full"],
+    "anchor": true,
+    "html": false
+  },
+  "editorScript": "theme-block-editor"
+}

@@ -52,14 +52,14 @@ ${expectedRequire}
   if (!existsSync(rootIndexPhp)) {
     writeFileSync(rootIndexPhp, rootIndexContent, 'utf8');
     if (!quiet) {
-      console.log(`   ✓ Đã tạo root index.php (bridge → ${cleanFolderWp}/wp-blog-header.php)`);
+      console.log(`   ✓ Created root index.php (bridge → ${cleanFolderWp}/wp-blog-header.php)`);
     }
   } else {
     const currentContent = readFileSync(rootIndexPhp, 'utf8');
     if (!currentContent.includes(expectedRequire) || currentContent.includes('setup-config.php')) {
       writeFileSync(rootIndexPhp, rootIndexContent, 'utf8');
       if (!quiet) {
-        console.log(`   ✓ Đã cập nhật root index.php (chuẩn WordPress bridge → ${cleanFolderWp}/wp-blog-header.php)`);
+        console.log(`   ✓ Updated root index.php (standard WordPress bridge → ${cleanFolderWp}/wp-blog-header.php)`);
       }
     }
   }
@@ -81,19 +81,19 @@ RewriteRule . index.php [L]
   if (!existsSync(rootHtaccess)) {
     writeFileSync(rootHtaccess, rootHtaccessContent, 'utf8');
     if (!quiet) {
-      console.log(`   ✓ Đã tạo root .htaccess mặc định của WordPress`);
+      console.log(`   ✓ Created default WordPress root .htaccess`);
     }
   } else {
     const currentHtaccess = readFileSync(rootHtaccess, 'utf8');
     if (currentHtaccess.trim() !== rootHtaccessContent.trim()) {
       writeFileSync(rootHtaccess, rootHtaccessContent, 'utf8');
       if (!quiet) {
-        console.log(`   ✓ Đã chuẩn hóa root .htaccess (chỉ giữ .htaccess mặc định của WordPress)`);
+        console.log(`   ✓ Normalized root .htaccess (kept only the default WordPress .htaccess)`);
       }
     }
   }
 
-  // 3. Tự động dọn sạch mã Dynamic URLs cũ nếu còn sót lại từ cache (wp-config-sample.php hoặc wp-config.php)
+  // 3. Remove leftover Dynamic URLs code from cache (wp-config-sample.php or wp-config.php)
   const subWpDir = join(publicDir, cleanFolderWp);
   if (existsSync(subWpDir)) {
     for (const file of ['wp-config-sample.php', 'wp-config.php']) {
@@ -105,7 +105,7 @@ RewriteRule . index.php [L]
           content = content.replace(/\/\/ Dynamic URLs for WordPress[\s\S]*?define\('WP_SITEURL'[\s\S]*?\);\n/g, '');
           writeFileSync(filePath, content, 'utf8');
           if (!quiet) {
-            console.log(`   ✓ Đã dọn dẹp mã Dynamic URLs cũ trong ${cleanFolderWp}/${file}`);
+            console.log(`   ✓ Removed old Dynamic URLs code in ${cleanFolderWp}/${file}`);
           }
         }
       }

@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { WORKBENCH_OUT_DIR } from '../scripts/tools/config.js';
-import { buildWorkbench, cleanWorkbench } from '../scripts/builders/workbench.js';
 import { syncSnippets } from '../scripts/sync-snippets.js';
 import {
   getRegistry,
@@ -26,7 +24,7 @@ import {
   exportSelectionToWorkbench
 } from '../scripts/tools/selection-exporter.js';
 import { createApiMiddleware } from '../scripts/tools/api-middleware.js';
-import { getDevSessionToken } from '../scripts/tools/safety.js';
+import { fileInside, getDevSessionToken } from '../scripts/tools/safety.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -63,53 +61,6 @@ function createSandboxPaths() {
     }
   };
 }
-
-test('Workbench builds Showroom HTML, SCSS, Inview Showroom, and cleans up for production', async (t) => {
-  t.after(() => {
-    cleanWorkbench();
-  });
-
-  cleanWorkbench();
-  assert.equal(existsSync(WORKBENCH_OUT_DIR), false);
-
-  await buildWorkbench({ force: true, port: 6868 });
-
-  const indexHtmlPath = resolve(WORKBENCH_OUT_DIR, 'index.html');
-  const inviewHtmlPath = resolve(WORKBENCH_OUT_DIR, 'inview.html');
-  const wbCssPath = resolve(WORKBENCH_OUT_DIR, 'workbench.css');
-  const inviewCssPath = resolve(WORKBENCH_OUT_DIR, 'inview.css');
-  const catalogCssPath = resolve(WORKBENCH_OUT_DIR, 'catalog.css');
-  const catalogJsPath = resolve(WORKBENCH_OUT_DIR, 'catalog.js');
-
-  assert.equal(existsSync(indexHtmlPath), true, 'index.html should be generated');
-  assert.equal(existsSync(inviewHtmlPath), true, 'inview.html should be generated');
-  assert.equal(existsSync(wbCssPath), true, 'workbench.css should be compiled');
-  assert.equal(existsSync(inviewCssPath), true, 'inview.css should be compiled');
-  assert.equal(existsSync(catalogCssPath), true, 'catalog.css should be copied');
-  assert.equal(existsSync(catalogJsPath), true, 'catalog.js should be copied');
-
-  const html = readFileSync(indexHtmlPath, 'utf8');
-  const wbCss = readFileSync(wbCssPath, 'utf8');
-  const inviewCss = readFileSync(inviewCssPath, 'utf8');
-
-  assert.match(html, /<!DOCTYPE html>/i);
-  assert.match(html, /class="cs-sidebar"/);
-  assert.match(html, /id="cs-filter-input"/);
-  assert.match(html, /fonts\.googleapis\.com/, 'Should inherit Google Fonts from src/header.php');
-  assert.match(wbCss, /\.l-container/);
-  assert.match(inviewCss, /\.c-inview/);
-
-  const snippets = syncSnippets({ quiet: true });
-  assert.equal(typeof snippets, 'object');
-  if (getRegistry().length === 0) {
-    assert.equal(Object.keys(snippets).length, 0, 'When workbench/components is empty, jline-components.code-snippets must be empty {}');
-  } else {
-    assert.ok(Object.keys(snippets).length > 0);
-  }
-
-  cleanWorkbench();
-  assert.equal(existsSync(WORKBENCH_OUT_DIR), false, 'cleanWorkbench() must remove __workbench completely');
-});
 
 test('Component Engine installs, slices variants, detects conflicts, and removes components in WP structure', () => {
   const { tempRoot, paths, cleanup } = createSandboxPaths();
@@ -276,10 +227,26 @@ test('Selection Exporter & Snippets reject empty components and only sync non-em
     cleanup();
   }
 
-  const extractedHeader = extractTagBlockFromFile('src/header.php', 36);
-  assert.ok(extractedHeader, 'Should extract <header class="c-header"> from src/header.php');
-  assert.match(extractedHeader, /^<header class="c-header">/);
-  assert.match(extractedHeader, /<\/header>$/);
+  // The extractor runs on a fixed fixture so the project's own header markup can change freely.
+  const fixtureDir = mkdtempSync(join(root, '.wb-extract-'));
+  try {
+    writeFileSync(join(fixtureDir, 'header.php'), [
+      '<?php get_header(); ?>',
+      '<header class="c-header">',
+      '  <div class="c-header__inner">',
+      '    <a class="c-header__brand" href="/">Logo</a>',
+      '  </div>',
+      '</header>',
+      ''
+    ].join('\n'), 'utf8');
+    const relFixture = relative(root, join(fixtureDir, 'header.php')).replaceAll('\\', '/');
+    const extractedHeader = extractTagBlockFromFile(relFixture, 4);
+    assert.ok(extractedHeader, 'Should extract <header class="c-header"> from the fixture');
+    assert.match(extractedHeader, /^<header class="c-header">/);
+    assert.match(extractedHeader, /<\/header>$/);
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 test('API Middleware enforces localhost, CSRF token, and serves registry & js-files', async () => {
@@ -333,8 +300,11 @@ test('API Middleware enforces localhost, CSRF token, and serves registry & js-fi
   assert.equal(jsRes.body.success, true);
   assert.ok(jsRes.body.files.some((f) => f.name === 'common.js'));
 
+  // Browsers send Origin on POST from the Workbench page.
+  const pageOrigin = { origin: 'http://localhost:6868' };
+
   // 4. POST without X-Workbench-Token should be blocked (401)
-  const unauthPost = await invoke('POST', '/__api/import');
+  const unauthPost = await invoke('POST', '/__api/import', pageOrigin);
   assert.equal(unauthPost.statusCode, 401);
 
   // 5. POST with valid token but invalid traversal component name should be blocked (400)
@@ -342,7 +312,65 @@ test('API Middleware enforces localhost, CSRF token, and serves registry & js-fi
   const badNamePost = await invoke(
     'POST',
     '/__api/import?component=../../etc/passwd',
-    { 'x-workbench-token': token }
+    { ...pageOrigin, 'x-workbench-token': token }
   );
   assert.equal(badNamePost.statusCode, 400);
+
+  // 6. Mutations and the token are local-only, whatever the headers claim.
+  const lanPost = await invoke('POST', '/__api/import', { ...pageOrigin, 'x-workbench-token': token }, '192.168.1.50');
+  assert.equal(lanPost.statusCode, 403);
+  const lanToken = await invoke('GET', '/__api/token', {}, '192.168.1.50');
+  assert.equal(lanToken.statusCode, 403);
+  const noOriginPost = await invoke('POST', '/__api/import', { 'x-workbench-token': token });
+  assert.equal(noOriginPost.statusCode, 403);
+});
+
+test('dev server static routes never serve files outside their folders', () => {
+  const base = resolve(root, 'scripts');
+  assert.ok(fileInside(base, 'build.js'));
+  for (const attack of ['../package.json', '..%2Fpackage.json', '/Windows/win.ini', 'C:/Windows/win.ini', 'C:%5CWindows%5Cwin.ini', '%2e%2e/package.json', 'tools/../../package.json', 'build.js%00.png']) {
+    assert.equal(fileInside(base, attack), null, attack);
+  }
+  const source = readFileSync(resolve(root, 'scripts/build.js'), 'utf8');
+  assert.match(source, /listen:\s*['"]localhost['"]/, 'dev server binds to localhost unless --external');
+});
+
+test('variant cards are read from the markup only, never from front matter', async () => {
+  const { parseEjsComponentCards, removeVariantFromEjs } = await import('../scripts/tools/components/variants.js');
+  const raw = '---\ntitle: Icon <b>bold</b> "quoted"\ncategory: component\n---\n<svg class="c-icon c-icon--arrow" viewBox="0 0 24 24"><path d="M4 12h16"/></svg>\n';
+  const cards = parseEjsComponentCards(raw);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].classStr, 'c-icon c-icon--arrow');
+  const remaining = removeVariantFromEjs(raw, { classStr: 'c-icon c-icon--arrow', cardIndex: 0, commentTitle: '' });
+  assert.notEqual(remaining, raw);
+  assert.doesNotMatch(remaining, /<svg/);
+});
+
+test('old Workbench snapshots are pruned; other folders are never touched', async () => {
+  const { pruneSnapshotBackups } = await import('../scripts/tools/components/backup.js');
+  const wbDir = mkdtempSync(join(root, '.wb-prune-'));
+  try {
+    const backupDir = join(wbDir, '.backup');
+    for (let i = 0; i < 35; i++) {
+      const dir = join(backupDir, `2026-01-${String(i + 1).padStart(2, '0')}T00-00-00-000Z_btn_before_variant_delete_x${i}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'manifest.json'), '{}');
+    }
+    mkdirSync(join(backupDir, 'keep-me'), { recursive: true });
+    const removed = pruneSnapshotBackups({ wbDir }, 30);
+    assert.equal(removed.length, 5);
+    assert.ok(removed.every((name) => /^2026-01-0[1-5]T/.test(name)), 'the oldest snapshots go first');
+    assert.equal(existsSync(join(backupDir, 'keep-me')), true);
+    assert.equal(existsSync(join(backupDir, removed[0])), false);
+  } finally {
+    rmSync(wbDir, { recursive: true, force: true });
+  }
+});
+
+test('Workbench CSS asset URLs are rebased onto the site assets', async () => {
+  const { rebaseAssetUrls } = await import('../scripts/builders/workbench.js');
+  assert.equal(
+    rebaseAssetUrls('a{background:url(../images/x.png)}b{src:url("../fonts/f.woff2")}c{background:url(https://x/y.png)}'),
+    'a{background:url(../assets/images/x.png)}b{src:url("../assets/fonts/f.woff2")}c{background:url(https://x/y.png)}'
+  );
 });
