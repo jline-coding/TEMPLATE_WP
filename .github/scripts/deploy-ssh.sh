@@ -155,7 +155,11 @@ RSYNC_DRY=()
 # (excluded paths are also protected from --delete).
 RSYNC_DATA_EXCLUDES=(--exclude='mailformpro/data/' --exclude='iplogs/*.dat.cgi')
 # Runtime folders some plugins write into (captcha images, caches, logs) are kept on the server.
-RSYNC_PLUGIN_PROTECT=(--filter='P tmp/' --filter='P cache/' --filter='P logs/' --filter='P uploads/' --filter='P backups/')
+# Anchored ("/cache/") so only the plugin's own top-level folder matches, never code such as
+# vendor/psr/cache. Plain excludes (not "P" protect rules): an excluded folder is neither uploaded
+# nor deleted by --delete, and older server rsync (3.1.x) rejects a file list containing names its
+# protect rules match ("rejecting excluded file-list name", protocol incompatibility, code 2).
+RSYNC_PLUGIN_PROTECT=(--exclude='/tmp/' --exclude='/cache/' --exclude='/logs/' --exclude='/uploads/' --exclude='/backups/')
 
 # CGI scripts with CRLF line endings fail on the server (500). Normalise the build output.
 CONVERTED=$(node "$MFP_TOOL" normalize "$SOURCE_FOLDER" | wc -l)
