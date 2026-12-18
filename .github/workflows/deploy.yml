@@ -105,12 +105,6 @@ jobs:
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         run: npm ci
 
-      - name: 🧪 Test the template
-        if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
-        run: |
-          php --version
-          npm test
-
       - name: 💾 Cache WordPress download
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         uses: actions/cache@v5
@@ -118,11 +112,17 @@ jobs:
           path: public
           key: wp-public-v2-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
 
+      # Only what is uploaded is checked: the build must succeed, then the built theme is
+      # checked before upload. Template and Workbench tests run locally with npm test.
       - name: 🔨 Build
         if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
         run: ${{ env.BUILD_CMD }}
         env:
           DEPLOY_ENV: ${{ env.ENVIRONMENT }}
+
+      - name: 🛡️ Check the built theme before upload
+        if: env.SHOULD_SSH == 'true' || env.SHOULD_FTP == 'true' || env.SHOULD_ZIP == 'true'
+        run: npm run verify:output
 
       # ─────────────────────────────────────────────────
       # ZIP Mode

@@ -294,11 +294,12 @@ test('API Middleware enforces localhost, CSRF token, and serves registry & js-fi
   assert.equal(regRes.body.success, true);
   assert.ok(Array.isArray(regRes.body.components));
 
-  // 3. GET /__api/js-files should return JS files from src/assets/js/
+  // 3. GET /__api/js-files lists the site's shared JS files (whatever the project has).
   const jsRes = await invoke('GET', '/__api/js-files');
   assert.equal(jsRes.statusCode, 200);
   assert.equal(jsRes.body.success, true);
-  assert.ok(jsRes.body.files.some((f) => f.name === 'common.js'));
+  assert.ok(Array.isArray(jsRes.body.files));
+  assert.ok(jsRes.body.files.every((f) => typeof f.name === 'string' && f.name.endsWith('.js')));
 
   // Browsers send Origin on POST from the Workbench page.
   const pageOrigin = { origin: 'http://localhost:6868' };

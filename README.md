@@ -25,6 +25,7 @@ npm run dev
 ```
 
 回帰テスト: `npm test`。PHP テストは PATH の `php` または `PHP_BINARY` を使用します。
+GitHub のデプロイとリリースが確認するのは、サーバーに送るものだけです: ビルドが成功すること、そしてビルド後のテーマのチェック（`npm run verify:output`: テーマがない、WordPress が認識できない、`.env` や `__workbench` が含まれる場合に停止）。PHP の構文エラーなどは警告として表示するだけで、デプロイは止めません。Workbench はサーバーに送られないため、デプロイでは確認しません。
 `npm run link` は既存の通常ファイル・ディレクトリを削除しません。競合する場合は `project_dir` を変更してください。
 
 ## 3. システム要件
@@ -111,6 +112,7 @@ npm run dev
 ```
 
 Chạy kiểm thử: `npm test`. Các bài kiểm tra PHP dùng `php` trong PATH hoặc biến `PHP_BINARY`; nếu chưa có PHP, các bài đó sẽ được bỏ qua.
+Deploy và release trên GitHub chỉ kiểm tra những gì được đẩy lên server: build phải thành công, rồi kiểm tra theme sau khi build (`npm run verify:output`: dừng khi không có theme, WordPress không nhận ra theme, hoặc có `.env`/`__workbench` trong theme). Lỗi PHP (cú pháp, `require` tới file không tồn tại) chỉ hiện cảnh báo, không chặn deploy. Workbench không được đẩy lên server nên deploy không kiểm tra nó.
 `npm run link` giữ nguyên file/thư mục thật đã tồn tại. Nếu trùng đường dẫn, hãy đổi `project_dir`.
 
 ## 3. Yêu cầu hệ thống

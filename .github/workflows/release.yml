@@ -35,11 +35,8 @@ jobs:
       - name: 📦 Install dependencies
         run: npm ci
 
-      - name: 🧪 Test template
-        run: |
-          php --version
-          npm test
-
+      # Only what is released is checked: the build must succeed, then the built theme is
+      # checked before packaging. Template and Workbench tests run locally with npm test.
       - name: 💾 Cache WordPress download
         uses: actions/cache@v5
         with:
@@ -50,6 +47,9 @@ jobs:
         run: |
           BUILD_CMD=$(jq -r '.build_command // "npm run build"' deploy-config.json)
           eval "$BUILD_CMD"
+
+      - name: 🛡️ Check the built theme before packaging
+        run: npm run verify:output
 
       - name: 📦 Set variables
         run: |

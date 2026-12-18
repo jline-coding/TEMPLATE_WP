@@ -11,3 +11,10 @@ Thumbs.db
  
 # Workbench snapshots (local only)
 workbench/.backup/
+
+# Throw-away folders created by the tests (left behind only if a test run is killed)
+.template-test-*/
+.wb-test-*/
+.wb-out-*/
+.wb-extract-*/
+.wb-prune-*/
