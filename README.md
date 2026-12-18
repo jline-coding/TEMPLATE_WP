@@ -42,6 +42,8 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
   "folder_wp": "wp-bridge2026",
   "source_folder": "public",
   "build_command": "npm run wp:download && npm run build",
+  "use_webp": true,
+  "use_scss": true,
   "production": {
     "deploy_method": "----(zip)----(ftp)----(ssh)----",
     "server": "----YOUR_SERVER_NAME_CONFIG-----",
@@ -69,6 +71,8 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
 | `folder_wp` | (任意) WordPress のインストール先サブディレクトリ名（例: `wp-bridge2026`, `wp`）。空文字、`false`、または未設定の場合はルート直下に配置されます（`project_dir/folder_wp`）。 |
 | `source_folder` | サーバーにデプロイするビルド済みソースコードのディレクトリ名を指定します。 |
 | `build_command` | GitHub Actions がデプロイを開始する前に、WordPress コアのダウンロードとビルドを自動的に実行するためのコマンドです。引数を追加して特定の WP バージョンを指定することも可能です（例: `npm run wp:download -- --version=6.5.2`）。 |
+| `use_webp` | (任意) 既定 `true`: JPG/PNG を WebP に変換。`false`: 変換せずそのままコピー（テーマ内の画像パスも `.jpg`/`.png` で記述）。 |
+| `use_scss` | (任意) 既定 `true`: SCSS をコンパイル。`false`: SCSS を使わず `src/assets/css/` に書いた素の CSS をそのまま出力。Workbench は SCSS 前提のため起動せず、関連テストも自動スキップ。 |
 | `"production"` | クライアントの本番環境 (Production) 向けのパラメータ設定です。 |
 | `"test"` | 内部テスト/ステージング環境 (Test/Staging) 向けのパラメータ設定です。 |
 | `"deploy_method"` | サーバーへのデプロイ方法。`ssh` (推奨) , `ftp` , またはパッケージ出力用の `zip` の3つのオプションから選択します。 |
@@ -129,6 +133,8 @@ Deploy và release trên GitHub chỉ kiểm tra những gì được đẩy lê
   "folder_wp": "wp-bridge2026",
   "source_folder": "public",
   "build_command": "npm run wp:download && npm run build",
+  "use_webp": true,
+  "use_scss": true,
   "production": {
     "deploy_method": "----(zip)----(ftp)----(ssh)----",
     "server": "----YOUR_SERVER_NAME_CONFIG-----",
@@ -156,6 +162,8 @@ Deploy và release trên GitHub chỉ kiểm tra những gì được đẩy lê
 | `folder_wp` | (Tùy chọn) Tên thư mục con lưu trữ WordPress (ví dụ: `wp-bridge2026`, `wp`). Nếu để rỗng `""`, `false` hoặc không khai báo thì hệ thống lưu trữ trực tiếp tại thư mục gốc như cũ. Đường dẫn đích sẽ là `project_dir/folder_wp`. |
 | `source_folder` | Chỉ định tên thư mục mã nguồn đã được biên dịch (build) để xuất bản lên máy chủ. |
 | `build_command` | Chuỗi lệnh tự động tải cấu trúc WordPress và biên dịch tài nguyên trước khi GitHub Action tiến hành triển khai. Có thể cài đặt phiên bản WP cụ thể bằng tham số (Ví dụ: bổ sung `npm run wp:download -- --version=6.5.2`). |
+| `use_webp` | (Tùy chọn) Mặc định `true`: chuyển JPG/PNG sang WebP. `false`: giữ nguyên ảnh gốc (đường dẫn ảnh trong theme cũng viết `.jpg`/`.png`). |
+| `use_scss` | (Tùy chọn) Mặc định `true`: biên dịch SCSS. `false`: không dùng SCSS, viết CSS thuần trong `src/assets/css/` và được xuất nguyên vẹn. Workbench cần SCSS nên không chạy, các test liên quan tự bỏ qua. |
 | `"production"` | Cấu hình thông số triển khai cho môi trường chính thức (Production) của khách hàng. |
 | `"test"` | Cấu hình thông số triển khai cho môi trường kiểm thử (Test/Staging) nội bộ. |
 | `"deploy_method"` | Phương thức truyền tải mã nguồn. Hỗ trợ 3 lựa chọn: `ssh` (khuyên dùng), `ftp`, hoặc `zip` (chỉ đóng gói phát hành). |

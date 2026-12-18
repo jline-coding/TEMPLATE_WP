@@ -62,6 +62,34 @@ test('production builds valid SCSS, fails invalid SCSS, and clean preserves Word
   assert(fs.existsSync(path.join(f.dir, 'public/wp-core-sentinel.php')));
 });
 
+test('use_webp and use_scss: false copy images and plain CSS as they are', async (t) => {
+  const f = fixture(t);
+  const src = (p) => path.join(f.dir, 'src/assets', p);
+  fs.mkdirSync(src('images'), { recursive: true });
+  fs.mkdirSync(src('css'), { recursive: true });
+  fs.writeFileSync(src('images/photo.jpg'), await sharp({ create: { width: 4, height: 4, channels: 3, background: '#f00' } }).jpeg().toBuffer());
+  fs.writeFileSync(src('scss/common.scss'), '.from-scss { color: red; }');
+  fs.writeFileSync(src('css/common.css'), '.plain   { color:blue }');
+
+  // Defaults (both on): WebP and compiled SCSS, exactly as before.
+  let result = f.run('build.js');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert(fs.existsSync(path.join(f.theme, 'assets/images/photo.webp')));
+  assert(!fs.existsSync(path.join(f.theme, 'assets/images/photo.jpg')));
+  assert.match(fs.readFileSync(path.join(f.theme, 'assets/css/common.css'), 'utf8'), /\.from-scss/);
+
+  // Both off: originals copied unchanged, stale WebP and compiled CSS removed, SCSS never shipped.
+  f.configure({ use_webp: false, use_scss: 'false' });
+  result = f.run('build.js');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /use_webp: false/);
+  assert.match(result.stdout, /use_scss: false/);
+  assert.deepEqual(fs.readFileSync(path.join(f.theme, 'assets/images/photo.jpg')), fs.readFileSync(src('images/photo.jpg')));
+  assert(!fs.existsSync(path.join(f.theme, 'assets/images/photo.webp')));
+  assert.equal(fs.readFileSync(path.join(f.theme, 'assets/css/common.css'), 'utf8'), '.plain   { color:blue }');
+  assert(!fs.existsSync(path.join(f.theme, 'assets/scss')));
+});
+
 test('link preserves real directories and files, and safely creates/replaces links', (t) => {
   const f = fixture(t);
   const www = path.join(f.dir, 'www');

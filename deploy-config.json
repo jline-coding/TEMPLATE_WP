@@ -4,6 +4,8 @@
   "folder_wp": "wp-bridge2026",
   "source_folder": "public",
   "build_command": "npm run clean && npm run wp:download && npm run build",
+  "use_webp": true,
+  "use_scss": true,
   "production": {
     "deploy_method": "zip",
     "server": ""

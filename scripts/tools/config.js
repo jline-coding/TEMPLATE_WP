@@ -19,6 +19,20 @@ try {
 
 import { assertSafeOutputDir } from './safety.js';
 
+/** true/false or "true"/"false" from deploy-config.json; anything else keeps the default. */
+function readFlag(value, fallback) {
+  if (value === true || value === false) return value;
+  const text = String(value ?? '').trim().toLowerCase();
+  if (text === 'true') return true;
+  if (text === 'false') return false;
+  return fallback;
+}
+// "use_webp": false → JPG/PNG are copied as they are instead of being converted to WebP.
+export const USE_WEBP = readFlag(configData && configData.use_webp, true);
+// "use_scss": false → no SCSS compile: write plain CSS in src/assets/css/ (copied as is).
+// The Workbench needs SCSS, so it is not built in that mode.
+export const USE_SCSS = readFlag(configData && configData.use_scss, true);
+
 export const SOURCE_FOLDER = (configData && (configData.source_folder_name || configData.source_folder))
   ? String(configData.source_folder_name || configData.source_folder).replace(/^\/+|\/+$/g, '')
   : 'public';

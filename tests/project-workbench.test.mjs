@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import test from 'node:test';
+import nodeTest from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as sass from 'sass-embedded';
 
@@ -18,9 +18,15 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 // Build into a disposable folder so a running dev server keeps serving its own Workbench.
 const outDir = mkdtempSync(join(root, '.wb-out-'));
 process.env.WORKBENCH_OUT_DIR = relative(root, outDir);
-test.after(() => rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+nodeTest.after(() => rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
-const { WORKBENCH_DIR, WORKBENCH_LAYOUT_DIR, WORKBENCH_OUT_DIR } = await import('../scripts/tools/config.js');
+const { WORKBENCH_DIR, WORKBENCH_LAYOUT_DIR, WORKBENCH_OUT_DIR, USE_SCSS } = await import('../scripts/tools/config.js');
+
+// The Workbench is built from SCSS. With "use_scss": false in deploy-config.json the project
+// does not use it, so these checks are skipped instead of failing.
+const test = USE_SCSS
+  ? nodeTest
+  : (name) => nodeTest(name, { skip: '"use_scss": false — the Workbench is not used in this project' }, () => {});
 const { buildWorkbench, cleanWorkbench } = await import('../scripts/builders/workbench.js');
 const { getRegistry } = await import('../scripts/tools/component-service.js');
 

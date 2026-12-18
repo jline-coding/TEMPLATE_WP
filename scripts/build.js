@@ -32,11 +32,11 @@ import dotenv from 'dotenv';
 import { cpus } from 'os';
 import { syncSnippets } from './sync-snippets.js';
 import { ensureRootBridgeFiles } from './wp-bridge.js';
-import { buildWorkbench, buildWorkbenchScss, cleanWorkbench } from './builders/workbench.js';
+import { buildWorkbench as buildWorkbenchFull, buildWorkbenchScss as buildWorkbenchScssOnly, cleanWorkbench } from './builders/workbench.js';
 import { createApiMiddleware } from './tools/api-middleware.js';
 import { ensureGitGuards } from './tools/git-guards.js';
 import { installExtension } from './tools/install-extension.js';
-import { WORKBENCH_DIR } from './tools/config.js';
+import { WORKBENCH_DIR, USE_WEBP, USE_SCSS } from './tools/config.js';
 import { fileInside } from './tools/safety.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -64,6 +64,22 @@ function resolveProjectName() {
 }
 const THEME_NAME = resolveProjectName();
 console.log(`[Config] Theme Name: ${THEME_NAME}`);
+if (!USE_WEBP) console.log('[Config] use_webp: false → JPG/PNG are copied as they are (no WebP)');
+if (!USE_SCSS) console.log('[Config] use_scss: false → plain CSS from src/assets/css/ (no SCSS compile, no Workbench)');
+
+// The Workbench is built from SCSS: with "use_scss": false it is skipped (and any old output removed).
+let workbenchSkipNoted = false;
+async function buildWorkbench(options) {
+  if (USE_SCSS) return buildWorkbenchFull(options);
+  cleanWorkbench();
+  if (!workbenchSkipNoted) {
+    workbenchSkipNoted = true;
+    console.log('[workbench] skipped: the Workbench needs SCSS ("use_scss": false in deploy-config.json)');
+  }
+}
+async function buildWorkbenchScss() {
+  if (USE_SCSS) return buildWorkbenchScssOnly();
+}
 
 // --- PATHS ---
 const SRC_THEME = resolve(ROOT, 'src');
@@ -230,7 +246,7 @@ function isScssSource(filePath) {
 }
 
 function isConvertImage(filePath) {
-  return isUnderDir(filePath, IMAGES_DIR) && CONVERT_IMG_EXTS.includes(extname(filePath).toLowerCase());
+  return USE_WEBP && isUnderDir(filePath, IMAGES_DIR) && CONVERT_IMG_EXTS.includes(extname(filePath).toLowerCase());
 }
 
 function isCopyImage(filePath) {
@@ -522,7 +538,7 @@ const postcssPlugins = [
 const importsCache = new Map();
 
 async function buildScss(changedFile) {
-  if (!existsSync(SCSS_DIR)) return;
+  if (!USE_SCSS || !existsSync(SCSS_DIR)) return;
   let entryFiles;
 
   if (changedFile) {
@@ -675,6 +691,31 @@ function findDependentEntries(changedPartial) {
 // Clean stale CSS files
 function cleanStaleCss() {
   const outCssDir = resolve(OUT_ASSETS, 'css');
+  if (!USE_SCSS) {
+    // Plain CSS mode: assets/css mirrors src/assets/css exactly. A file is copied whenever its
+    // content differs (an older compiled CSS with the same name may be newer than the source).
+    if (!existsSync(outCssDir)) return;
+    const srcCssDir = resolve(SRC_THEME, 'assets', 'css');
+    const srcCssFiles = existsSync(srcCssDir) ? walkSync(srcCssDir) : [];
+    const expected = new Set(srcCssFiles.map(f => norm(relative(srcCssDir, f))));
+    for (const file of srcCssFiles) {
+      const dest = resolve(outCssDir, relative(srcCssDir, file));
+      const content = readFileSync(file);
+      if (!existsSync(dest) || !readFileSync(dest).equals(content)) {
+        ensureDir(dirname(dest));
+        writeFileSync(dest, content);
+        console.log(`[css] ${norm(relative(srcCssDir, file))}`);
+      }
+    }
+    for (const f of walkSync(outCssDir)) {
+      const rel = norm(relative(outCssDir, f));
+      if (!expected.has(rel)) {
+        try { unlinkSync(f); console.log(`[clean] removed stale CSS: ${rel}`); } catch { /* ignore */ }
+      }
+    }
+    removeEmptyDirs(outCssDir);
+    return;
+  }
   if (!existsSync(outCssDir) || !existsSync(SCSS_DIR)) return;
 
   const scssEntries = fileCache.scssEntries.length > 0
@@ -930,7 +971,7 @@ async function startWatch() {
   console.log('\n╔══════════════════════════════════════════════╗');
   console.log(`║ BrowserSync → ${siteUrl}`.padEnd(47) + '║');
   console.log(`║ Local       → http://localhost:${port}/`.padEnd(47) + '║');
-  console.log(`║ Workbench   → ${workbenchUrl}`.padEnd(47) + '║');
+  if (USE_SCSS) console.log(`║ Workbench   → ${workbenchUrl}`.padEnd(47) + '║');
   if (FOLDER_WP) {
     console.log(`║ WP Admin    → ${adminUrl}`.padEnd(47) + '║');
   }
