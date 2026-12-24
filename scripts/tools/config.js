@@ -4,7 +4,6 @@ import { readFileSync, existsSync, readdirSync } from 'fs';
 
 export const __dirname = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(__dirname, '../..');
-export const SRC = resolve(ROOT, 'src');
 
 let configData = null;
 try {
@@ -18,6 +17,15 @@ try {
 } catch (e) { /* ignore */ }
 
 import { assertSafeOutputDir } from './safety.js';
+import { resolveSiteLayout } from '../site-layout.js';
+
+// "site_mode": "wp" → src/ is the theme. "html_wp" → the theme is src/<folder_wp>_theme/ and the
+// rest of src/ is the site around WordPress. Wrong settings are reported by the build.
+let layout = { site: false, themeSource: 'src' };
+try { layout = resolveSiteLayout(configData || {}, { root: ROOT }); } catch { /* reported by the build */ }
+export const SITE_MODE = layout.site;
+/** The theme source folder. */
+export const SRC = resolve(ROOT, layout.themeSource);
 
 /** true/false or "true"/"false" from deploy-config.json; anything else keeps the default. */
 function readFlag(value, fallback) {
@@ -32,6 +40,8 @@ export const USE_WEBP = readFlag(configData && configData.use_webp, true);
 // "use_scss": false → no SCSS compile: write plain CSS in src/assets/css/ (copied as is).
 // The Workbench needs SCSS, so it is not built in that mode.
 export const USE_SCSS = readFlag(configData && configData.use_scss, true);
+// The Workbench previews a theme in src/ with its SCSS, so it is off with "site_mode": "html_wp" too.
+export const USE_WORKBENCH = USE_SCSS && !SITE_MODE;
 
 export const SOURCE_FOLDER = (configData && (configData.source_folder_name || configData.source_folder))
   ? String(configData.source_folder_name || configData.source_folder).replace(/^\/+|\/+$/g, '')

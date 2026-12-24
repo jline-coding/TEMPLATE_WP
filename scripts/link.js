@@ -15,6 +15,7 @@ import { execFileSync } from 'child_process';
 import { platform } from 'os';
 import dotenv from 'dotenv';
 import { ensureRootBridgeFiles } from './wp-bridge.js';
+import { loadSiteLayout } from './site-layout.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -29,29 +30,8 @@ function resolveSourceFolder() {
   return 'public';
 }
 
-function resolveFolderWp() {
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-    const env = process.env.DEPLOY_ENV;
-    const raw = (env && config[env] && config[env].folder_wp !== undefined)
-      ? config[env].folder_wp
-      : config.folder_wp;
-
-    if (raw === undefined || raw === null || raw === false || raw === 'false') {
-      return '';
-    }
-    const trimmed = String(raw).trim().replace(/^[\/\\]+|[\/\\]+$/g, '');
-    if (trimmed.includes('..') || !/^[a-zA-Z0-9_-]+$/.test(trimmed)) {
-      return '';
-    }
-    return trimmed;
-  } catch { /* fallback */ }
-  return '';
-}
-
 const SOURCE_FOLDER_NAME = resolveSourceFolder();
-const FOLDER_WP = resolveFolderWp();
+const FOLDER_WP = loadSiteLayout().folderWp;
 const PUBLIC_DIR = resolve(ROOT, SOURCE_FOLDER_NAME);
 const WP_DIR = FOLDER_WP ? resolve(PUBLIC_DIR, FOLDER_WP) : PUBLIC_DIR;
 

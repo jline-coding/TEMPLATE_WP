@@ -68,7 +68,8 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
 |---|---|
 | `theme_name` | 出力される WordPress テーマのディレクトリ名を指定します（例: `original-theme`）。 |
 | `project_dir` | サーバー上に Web サイトのコードを格納するために自動生成されるターゲットのディレクトリ名です（例: `task01`, `template_jline_wp`...）。 |
-| `folder_wp` | (任意) WordPress のインストール先サブディレクトリ名（例: `wp-bridge2026`, `wp`）。空文字、`false`、または未設定の場合はルート直下に配置されます（`project_dir/folder_wp`）。 |
+| `site_mode` | (任意) `"wp"`（既定）: `src/` がテーマの通常の WordPress サイト。`"html_wp"`: `src/` に HTML サイト、`src/<folder_wp>_theme/` にテーマを置く構成。[詳細](#site-ja) |
+| `folder_wp` | (任意) WordPress のインストール先サブディレクトリ名（例: `wp-bridge2026`, `wp`）。空文字、`false`、または未設定の場合はルート直下に配置されます（`project_dir/folder_wp`）。`"site_mode": "html_wp"` では必須です。 |
 | `source_folder` | サーバーにデプロイするビルド済みソースコードのディレクトリ名を指定します。 |
 | `build_command` | GitHub Actions がデプロイを開始する前に、WordPress コアのダウンロードとビルドを自動的に実行するためのコマンドです。引数を追加して特定の WP バージョンを指定することも可能です（例: `npm run wp:download -- --version=6.5.2`）。 |
 | `use_webp` | (任意) 既定 `true`: JPG/PNG を WebP に変換。`false`: 変換せずそのままコピー（テーマ内の画像パスも `.jpg`/`.png` で記述）。 |
@@ -78,6 +79,31 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
 | `"deploy_method"` | サーバーへのデプロイ方法。`ssh` (推奨) , `ftp` , またはパッケージ出力用の `zip` の3つのオプションから選択します。 |
 | `"server"` | サーバーの識別キー。この値は、GitHub の Repository または Organization で設定する Secret 名のプレフィックスと完全に一致させる必要があります。 |
 | `"basic_auth"` | (オプション) サイトに Basic 認証（パスワード保護）を設定したい場合のみ使用します。設定されている場合、システムは自動的に暗号化されたパスワードを使用して `.htaccess` ファイルを生成し、アクセスを制限します。Basic 認証が不要な場合は、この `"basic_auth"` ブロック全体を削除して構いません。 |
+
+<a id="site-ja"></a>
+### HTML サイトと WordPress を 1 つの `src/` で管理する場合 (`"site_mode": "html_wp"`)
+```json
+"project_dir": "recruit",
+"site_mode": "html_wp",
+"folder_wp": "wp"
+```
+テーマのフォルダ名は必ず `<folder_wp>_theme` です（`"folder_wp": "wp"` → `src/wp_theme/`）。通常の WordPress サイトに戻すには `"site_mode": "wp"` にし、テーマを `src/` の直下に置きます。
+
+| ソース | 出力 (`public/` とサーバーの `<project_dir>/`) |
+|---|---|
+| `src/wp_theme/` | `wp/wp-content/themes/<theme_name>/` |
+| `src/about.html`, `src/css/`, `src/js/`, `src/images/`, `src/form.php` | 同じパスにそのままコピー（WebP 変換なし） |
+| `src/scss/x.scss`, `src/assets/scss/x.scss` | `css/x.css`, `assets/css/x.css`（`scss` フォルダ → 隣の `css` フォルダ。`_` で始まるファイルは読み込み専用） |
+| 自動生成 | `index.php`, `.htaccess` |
+
+- テーマ内（`src/wp_theme/`）は通常のテーマと同じ処理です: `assets/scss` → `assets/css`、`assets/images` の WebP 変換、PHP/JS のコピー。`npm start` は両方を監視します。
+- `src/<folder_wp>_theme/` がない場合や、設定とフォルダが合わない場合はビルドを停止します。**公開中のサイトでは `folder_wp` を変更しないでください。**
+- 同じ URL に静的ファイルと WordPress の固定ページがある場合は、静的ファイルが表示されます。
+- 公開しないもの: 直下の `index.php`・ドットファイル・`wp/`、全階層の `.env`・`wp-config.php`・ログ・秘密鍵・`.sql`・圧縮ファイル・デザインデータ・`.scss`。除外したファイルはビルド時に表示します。
+- デプロイは追加と更新だけを行い、WordPress の外側のファイルをサーバーから**削除しません**。不要なファイルは手動で削除してください。
+- `zip` の場合は、リリースに `<theme_name>_static_<tag>.zip`（WordPress の外側のファイル）が追加されます。
+- このモードでは Workbench は使えません。
+- **既に公開中のサイト**に `ssh`/`ftp` でデプロイする場合: サーバーに `.repo_lock` がないと停止します。バックアップ後、`<project_dir>/.deploy/.repo_lock`（`ftp_git` 設定時は `<ftp_git>/.deploy/<project_dir>/.repo_lock`）を作成し、`owner/repo:production` と 1 行で記入してください。以後 WordPress 本体は変更されません。**テーマフォルダは `src/wp_theme/` と同じ内容になり、サーバーだけにあるテーマファイルは削除されます。**
 
 ## 5. ローカル環境ファイル (`.env`) の設定
 `.env` ファイルは、開発者のローカル環境でプロジェクトを実行するために使用されます。
@@ -159,7 +185,8 @@ Deploy và release trên GitHub chỉ kiểm tra những gì được đẩy lê
 |---|---|
 | `theme_name` | Tên thư mục theme WordPress sẽ được tạo ra và sử dụng cho dự án (ví dụ: `original-theme`). |
 | `project_dir` | Tên thư mục đích (thư mục gốc dự án) sẽ được hệ thống khởi tạo tự động để lưu trữ toàn bộ mã nguồn website trên máy chủ đích (ví dụ: `task01`, `template_jline_wp`...). |
-| `folder_wp` | (Tùy chọn) Tên thư mục con lưu trữ WordPress (ví dụ: `wp-bridge2026`, `wp`). Nếu để rỗng `""`, `false` hoặc không khai báo thì hệ thống lưu trữ trực tiếp tại thư mục gốc như cũ. Đường dẫn đích sẽ là `project_dir/folder_wp`. |
+| `site_mode` | (Tùy chọn) `"wp"` (mặc định): site WordPress bình thường, `src/` là theme. `"html_wp"`: `src/` chứa site HTML, theme nằm ở `src/<folder_wp>_theme/`. [Chi tiết](#site-vi) |
+| `folder_wp` | (Tùy chọn) Tên thư mục con lưu trữ WordPress (ví dụ: `wp-bridge2026`, `wp`). Nếu để rỗng `""`, `false` hoặc không khai báo thì hệ thống lưu trữ trực tiếp tại thư mục gốc như cũ. Đường dẫn đích sẽ là `project_dir/folder_wp`. Bắt buộc khi dùng `"site_mode": "html_wp"`. |
 | `source_folder` | Chỉ định tên thư mục mã nguồn đã được biên dịch (build) để xuất bản lên máy chủ. |
 | `build_command` | Chuỗi lệnh tự động tải cấu trúc WordPress và biên dịch tài nguyên trước khi GitHub Action tiến hành triển khai. Có thể cài đặt phiên bản WP cụ thể bằng tham số (Ví dụ: bổ sung `npm run wp:download -- --version=6.5.2`). |
 | `use_webp` | (Tùy chọn) Mặc định `true`: chuyển JPG/PNG sang WebP. `false`: giữ nguyên ảnh gốc (đường dẫn ảnh trong theme cũng viết `.jpg`/`.png`). |
@@ -169,6 +196,31 @@ Deploy và release trên GitHub chỉ kiểm tra những gì được đẩy lê
 | `"deploy_method"` | Phương thức truyền tải mã nguồn. Hỗ trợ 3 lựa chọn: `ssh` (khuyên dùng), `ftp`, hoặc `zip` (chỉ đóng gói phát hành). |
 | `"server"` | Khóa định danh của máy chủ. Giá trị này phải khớp với tiền tố tên cấu hình Secret (Repository Secrets) trên GitHub Repository hoặc Organization. |
 | `"basic_auth"` | (Tùy chọn) Chỉ sử dụng khi bạn muốn cài đặt xác thực cơ bản (Basic Auth - yêu cầu nhập tài khoản/mật khẩu để xem trang). Hệ thống sẽ tự động mã hoá và tạo file `.htaccess` ngăn chặn truy cập công khai. Nếu không có nhu cầu bảo vệ bằng mật khẩu, bạn có thể xóa hoàn toàn block `"basic_auth"` này khỏi file JSON. |
+
+<a id="site-vi"></a>
+### Quản lý site HTML và WordPress chung trong `src/` (`"site_mode": "html_wp"`)
+```json
+"project_dir": "recruit",
+"site_mode": "html_wp",
+"folder_wp": "wp"
+```
+Thư mục theme luôn có tên `<folder_wp>_theme` (`"folder_wp": "wp"` → `src/wp_theme/`). Muốn quay về site WordPress bình thường thì đặt `"site_mode": "wp"` và để theme ngay trong `src/`.
+
+| Nguồn | Kết quả (`public/` và `<project_dir>/` trên server) |
+|---|---|
+| `src/wp_theme/` | `wp/wp-content/themes/<theme_name>/` |
+| `src/about.html`, `src/css/`, `src/js/`, `src/images/`, `src/form.php` | Copy nguyên trạng, cùng đường dẫn (không đổi sang WebP) |
+| `src/scss/x.scss`, `src/assets/scss/x.scss` | `css/x.css`, `assets/css/x.css` (thư mục `scss` → thư mục `css` bên cạnh; file bắt đầu bằng `_` chỉ để import) |
+| Tự sinh | `index.php`, `.htaccess` |
+
+- Bên trong theme (`src/wp_theme/`) xử lý như theme bình thường: `assets/scss` → `assets/css`, `assets/images` đổi sang WebP, PHP/JS được copy. `npm start` theo dõi cả hai phần.
+- Thiếu `src/<folder_wp>_theme/`, hoặc cấu hình không khớp với thư mục, thì build sẽ dừng. **Không đổi `folder_wp` khi site đã chạy.**
+- Nếu file tĩnh và trang WordPress trùng URL thì file tĩnh được hiển thị.
+- Không được đưa lên: `index.php`, file bắt đầu bằng dấu chấm và `wp/` ở gốc `src/`; `.env`, `wp-config.php`, log, khóa bí mật, `.sql`, file nén, file thiết kế và `.scss` ở mọi cấp. Build sẽ liệt kê các file bị bỏ qua.
+- Deploy chỉ thêm và cập nhật, **không xóa** các file ngoài WordPress trên server. File không dùng nữa thì tự xóa bằng tay.
+- Với `zip`, bản release có thêm `<theme_name>_static_<tag>.zip` (các file ngoài WordPress).
+- Chế độ này không dùng được Workbench.
+- **Site đang chạy sẵn** mà deploy bằng `ssh`/`ftp`: deploy sẽ dừng khi server chưa có `.repo_lock`. Hãy backup, rồi tạo `<project_dir>/.deploy/.repo_lock` (nếu có `ftp_git` thì là `<ftp_git>/.deploy/<project_dir>/.repo_lock`) với đúng một dòng `owner/repo:production`. Từ đó WordPress core không bị đụng tới. **Riêng thư mục theme sẽ giống hệt `src/wp_theme/`: file theme chỉ có trên server sẽ bị xóa.**
 
 ## 5. Setup File Môi Trường Local (.env)
 File `.env` dùng để thiết lập cấu hình chạy tại máy tính của lập trình viên trong quá trình phát triển (Local).

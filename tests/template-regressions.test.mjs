@@ -7,11 +7,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import AdmZip from 'adm-zip';
+import { SRC as themeDir } from '../scripts/tools/config.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const php = process.env.PHP_BINARY || 'php';
 const hasPhp = spawnSync(php, ['-n', '-v'], { encoding: 'utf8' }).status === 0;
-const dropboxSource = path.join(root, 'src/contact/mailformpro/dropbox.php');
+const dropboxSource = path.join(themeDir, 'contact/mailformpro/dropbox.php');
 const dropboxSkip = !fs.existsSync(dropboxSource) ? 'Mailformpro is not used in this project'
   : !hasPhp ? 'PHP CLI is not available (set PHP_BINARY to run this test)' : false;
 sharp.cache(false); // Release image handles before watch tests overwrite files on Windows.

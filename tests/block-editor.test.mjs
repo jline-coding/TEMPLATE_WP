@@ -3,12 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
+import { SRC as themeDir } from '../scripts/tools/config.js';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const scriptPath = path.join(root, 'src/assets/js/blockeditor-variations.js');
-const phpPath = path.join(root, 'src/includes/editor-block-theme.php');
-const blockJsonPath = path.join(root, 'src/blocks/original-table/block.json');
+const scriptPath = path.join(themeDir, 'assets/js/blockeditor-variations.js');
+const phpPath = path.join(themeDir, 'includes/editor-block-theme.php');
+const blockJsonPath = path.join(themeDir, 'blocks/original-table/block.json');
 
 // The custom table block is optional: projects that prune it skip these tests.
 const hasBlockEditor = [scriptPath, phpPath, blockJsonPath].every((file) => fs.existsSync(file));

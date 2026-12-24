@@ -32,11 +32,12 @@ import dotenv from 'dotenv';
 import { cpus } from 'os';
 import { syncSnippets } from './sync-snippets.js';
 import { ensureRootBridgeFiles } from './wp-bridge.js';
+import { loadSiteLayout, siteScssTarget, siteWarnings, syncSiteFiles } from './site-layout.js';
 import { buildWorkbench as buildWorkbenchFull, buildWorkbenchScss as buildWorkbenchScssOnly, cleanWorkbench } from './builders/workbench.js';
 import { createApiMiddleware } from './tools/api-middleware.js';
 import { ensureGitGuards } from './tools/git-guards.js';
 import { installExtension } from './tools/install-extension.js';
-import { WORKBENCH_DIR, USE_WEBP, USE_SCSS } from './tools/config.js';
+import { WORKBENCH_DIR, USE_WEBP, USE_SCSS, USE_WORKBENCH } from './tools/config.js';
 import { fileInside } from './tools/safety.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -67,22 +68,30 @@ console.log(`[Config] Theme Name: ${THEME_NAME}`);
 if (!USE_WEBP) console.log('[Config] use_webp: false → JPG/PNG are copied as they are (no WebP)');
 if (!USE_SCSS) console.log('[Config] use_scss: false → plain CSS from src/assets/css/ (no SCSS compile, no Workbench)');
 
-// The Workbench is built from SCSS: with "use_scss": false it is skipped (and any old output removed).
+// "site_mode": theme in src/, or in src/<folder_wp>_theme/ with the rest of the site around it (site-layout.js).
+const LAYOUT = loadSiteLayout();
+if (LAYOUT.site) console.log(`[Config] site_mode: html_wp → theme from ${LAYOUT.themeSource}/, other files in src/ go next to WordPress`);
+
+// The Workbench is built from the SCSS of a theme in src/: with "use_scss": false or
+// "site_mode": "html_wp" it is skipped (and any old output removed).
 let workbenchSkipNoted = false;
 async function buildWorkbench(options) {
-  if (USE_SCSS) return buildWorkbenchFull(options);
+  if (USE_WORKBENCH) return buildWorkbenchFull(options);
   cleanWorkbench();
   if (!workbenchSkipNoted) {
     workbenchSkipNoted = true;
-    console.log('[workbench] skipped: the Workbench needs SCSS ("use_scss": false in deploy-config.json)');
+    console.log(LAYOUT.site
+      ? '[workbench] skipped: the Workbench needs "site_mode": "wp"'
+      : '[workbench] skipped: the Workbench needs SCSS ("use_scss": false in deploy-config.json)');
   }
 }
 async function buildWorkbenchScss() {
-  if (USE_SCSS) return buildWorkbenchScssOnly();
+  if (USE_WORKBENCH) return buildWorkbenchScssOnly();
 }
 
 // --- PATHS ---
-const SRC_THEME = resolve(ROOT, 'src');
+const SRC_ROOT = resolve(ROOT, 'src');
+const SRC_THEME = resolve(ROOT, LAYOUT.themeSource);
 
 function resolveSourceFolder() {
   try {
@@ -95,34 +104,14 @@ function resolveSourceFolder() {
   return 'public';
 }
 
-function resolveFolderWp() {
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-    const env = process.env.DEPLOY_ENV;
-    const raw = (env && config[env] && config[env].folder_wp !== undefined)
-      ? config[env].folder_wp
-      : config.folder_wp;
-
-    if (raw === undefined || raw === null || raw === false || raw === 'false') {
-      return '';
-    }
-    const trimmed = String(raw).trim().replace(/^[\/\\]+|[\/\\]+$/g, '');
-    if (trimmed.includes('..') || !/^[a-zA-Z0-9_-]+$/.test(trimmed)) {
-      return '';
-    }
-    return trimmed;
-  } catch { /* fallback */ }
-  return '';
-}
-
 const SOURCE_FOLDER_NAME = resolveSourceFolder();
-const FOLDER_WP = resolveFolderWp();
+const FOLDER_WP = LAYOUT.folderWp;
 if (FOLDER_WP) console.log(`[Config] WP Folder: ${FOLDER_WP}`);
 const OUT_PUBLIC = resolve(ROOT, SOURCE_FOLDER_NAME);
 const OUT_WP = FOLDER_WP ? resolve(OUT_PUBLIC, FOLDER_WP) : OUT_PUBLIC;
 const OUT_THEME = resolve(OUT_WP, 'wp-content', 'themes', THEME_NAME);
 const OUT_ASSETS = resolve(OUT_THEME, 'assets');
+let siteScssEntries = []; // SCSS entries outside the theme (html_wp), set by buildSiteFiles
 const PLUGINS_SRC = resolve(ROOT, 'plugins');
 const DEV_PLUGINS_SRC = resolve(ROOT, 'dev_plugins');
 const PLUGINS_DEST = resolve(OUT_WP, 'wp-content', 'plugins');
@@ -527,6 +516,28 @@ function buildCopyDevPlugins() {
 }
 
 // ─────────────────────────────────────────────
+// 2c. Site files (src/ outside <folder_wp>_theme/ → public/, next to WordPress)
+//     Only with "site_mode": "html_wp". Images are copied as they are: the HTML names them.
+// ─────────────────────────────────────────────
+function buildSiteFiles({ warn = false } = {}) {
+  const result = syncSiteFiles(LAYOUT, { root: ROOT, outDir: OUT_PUBLIC, useScss: USE_SCSS });
+  siteScssEntries = result.compiled.map(({ scss }) => resolve(SRC_ROOT, scss));
+  if (warn) siteWarnings(result).forEach((message) => console.warn(`[site] ⚠️ ${message}`));
+}
+
+const inTheme = (p) => norm(resolve(p)).startsWith(`${norm(SRC_THEME)}/`);
+
+/** Import root and output of an SCSS file: the theme's assets/scss, or a scss folder of the site. */
+function scssTarget(filePath) {
+  if (!LAYOUT.site || inTheme(filePath)) {
+    const rel = relative(SCSS_DIR, filePath).replace(/\.scss$/, '.css');
+    return { scssDir: SCSS_DIR, cssPath: resolve(OUT_ASSETS, 'css', rel) };
+  }
+  const target = siteScssTarget(norm(relative(SRC_ROOT, filePath)));
+  return target && { scssDir: resolve(SRC_ROOT, target.scssDir), cssPath: resolve(OUT_PUBLIC, target.css) };
+}
+
+// ─────────────────────────────────────────────
 // 3. SCSS → CSS (with import cache & parallel compile)
 // ─────────────────────────────────────────────
 const postcssPlugins = [
@@ -538,7 +549,7 @@ const postcssPlugins = [
 const importsCache = new Map();
 
 async function buildScss(changedFile) {
-  if (!USE_SCSS || !existsSync(SCSS_DIR)) return;
+  if (!USE_SCSS || (!LAYOUT.site && !existsSync(SCSS_DIR))) return;
   let entryFiles;
 
   if (changedFile) {
@@ -555,7 +566,7 @@ async function buildScss(changedFile) {
     }
   } else {
     // Full build: use cached SCSS entries
-    entryFiles = fileCache.scssEntries;
+    entryFiles = [...fileCache.scssEntries, ...siteScssEntries];
   }
 
   // Compile in parallel
@@ -565,11 +576,19 @@ async function buildScss(changedFile) {
 async function compileScssFile(filePath) {
   try {
     const source = readFileSync(filePath, 'utf8');
-    if (!source.trim() || /^{\\rtf/i.test(source)) return;
+    const { scssDir, cssPath } = scssTarget(filePath);
+    if (!source.trim() || /^{\\rtf/i.test(source)) {
+      // The site's file list expects this file (outside the theme only)
+      if (LAYOUT.site && !inTheme(filePath)) {
+        ensureDir(dirname(cssPath));
+        writeFileSync(cssPath, '', 'utf8');
+      }
+      return;
+    }
 
     const result = compileString(source, {
       url: pathToFileURL(filePath),
-      loadPaths: [SCSS_DIR],
+      loadPaths: [scssDir],
       style: 'expanded',
       sourceMap: isWatch,
     });
@@ -580,8 +599,7 @@ async function compileScssFile(filePath) {
       map: isWatch ? { inline: false, prev: result.sourceMap, annotation: true } : false,
     });
 
-    const rel = relative(SCSS_DIR, filePath);
-    const cssPath = resolve(OUT_ASSETS, 'css', rel.replace(/\.scss$/, '.css'));
+    const rel = relative(LAYOUT.site ? SRC_ROOT : SCSS_DIR, filePath);
     const mapPath = cssPath + '.map';
     ensureDir(dirname(cssPath));
 
@@ -603,15 +621,14 @@ async function compileScssFile(filePath) {
 }
 
 function findDependentEntries(changedPartial) {
-  if (!existsSync(SCSS_DIR)) return [];
-  const allFiles = walkSync(SCSS_DIR, (f) => extname(f) === '.scss');
+  const allFiles = [...walkSync(SCSS_DIR, (f) => extname(f) === '.scss'), ...siteScssEntries];
   const importRegex = /@(use|import|forward)\s+['"]([^'"]+)['"]/g;
 
-  function resolveImport(importPath, fromDir) {
+  function resolveImport(importPath, fromDir, scssDir) {
     const clean = importPath.replace(/\.(scss|sass)$/, '');
     const searchDirs = [fromDir];
-    if (SCSS_DIR && resolve(fromDir) !== resolve(SCSS_DIR)) {
-      searchDirs.push(SCSS_DIR);
+    if (scssDir && resolve(fromDir) !== resolve(scssDir)) {
+      searchDirs.push(scssDir);
     }
 
     for (const dir of searchDirs) {
@@ -647,7 +664,7 @@ function findDependentEntries(changedPartial) {
         imports.push(imp);
       }
       const resolved = imports
-        .map((p) => resolveImport(p, dirname(filePath)))
+        .map((p) => resolveImport(p, dirname(filePath), scssTarget(filePath)?.scssDir))
         .filter(Boolean);
       importsCache.set(key, resolved);
       return resolved;
@@ -810,6 +827,9 @@ async function fullBuild(options = {}) {
     ensureRootBridgeFiles(OUT_PUBLIC, FOLDER_WP, { quiet: true });
   }
 
+  // Files outside the theme, next to WordPress (only with "site_mode": "html_wp")
+  buildSiteFiles({ warn: true });
+
   // Invalidate file cache for fresh full build
   fileCache.invalidate();
   importsCache.clear();
@@ -971,7 +991,7 @@ async function startWatch() {
   console.log('\n╔══════════════════════════════════════════════╗');
   console.log(`║ BrowserSync → ${siteUrl}`.padEnd(47) + '║');
   console.log(`║ Local       → http://localhost:${port}/`.padEnd(47) + '║');
-  if (USE_SCSS) console.log(`║ Workbench   → ${workbenchUrl}`.padEnd(47) + '║');
+  if (USE_WORKBENCH) console.log(`║ Workbench   → ${workbenchUrl}`.padEnd(47) + '║');
   if (FOLDER_WP) {
     console.log(`║ WP Admin    → ${adminUrl}`.padEnd(47) + '║');
   }
@@ -1008,7 +1028,8 @@ async function startWatch() {
     open: shouldOpenBrowser(),
     notify: false,
     ui: false,
-    middleware: [
+    // With html_wp, /assets/ belongs to the site, and the Workbench is off.
+    middleware: LAYOUT.site ? [] : [
       createApiMiddleware({
         onProjectChanged: async (action) => {
           fileCache.invalidate();
@@ -1041,7 +1062,7 @@ async function startWatch() {
     };
   }
 
-  const watcher = chokidarWatch('src/**', {
+  const watcher = chokidarWatch(`${LAYOUT.themeSource}/**`, {
     cwd: ROOT,
     ignoreInitial: true,
     awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 50 },
@@ -1188,6 +1209,36 @@ async function startWatch() {
 
     const devEntries = readdirSync(DEV_PLUGINS_SRC);
     console.log(`[watch] Watching dev_plugins/ (${devEntries.length} plugin: ${devEntries.join(', ')})`);
+  }
+
+  // ── Site files outside the theme (html_wp): watch live ──
+  if (LAYOUT.site) {
+    const changed = new Set();
+    let timer = null;
+    const update = async () => {
+      const paths = [...changed];
+      changed.clear();
+      const isScss = (p) => extname(p) === '.scss';
+      const scss = paths.filter(isScss);
+      if (scss.length) importsCache.clear();
+      buildSiteFiles(); // copies, removes and refreshes the list of SCSS entries
+      for (const p of scss) {
+        if (existsSync(p) && scssTarget(p)) await buildScss(p);
+      }
+      const onlyStyles = paths.every((p) => isScss(p) || extname(p) === '.css');
+      browserSync.reload(onlyStyles ? '*.css' : undefined);
+    };
+    chokidarWatch(SRC_ROOT, {
+      ignored: (p) => norm(resolve(p)) === norm(SRC_THEME) || inTheme(p),
+      ignoreInitial: true,
+      awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 50 },
+    }).on('all', (event, p) => {
+      // One pass for a burst of events (saving several files, renaming a folder)
+      changed.add(resolve(p));
+      clearTimeout(timer);
+      timer = setTimeout(() => update().catch((err) => console.error('[site] Error:', err.message)), 100);
+    });
+    console.log(`[watch] Watching src/ outside ${basename(SRC_THEME)}/ (site files)`);
   }
 
   // ── Workbench (workbench/): watch live ──

@@ -59,6 +59,11 @@ else
     SOURCE_WP_DIR="$SOURCE_FOLDER"
 fi
 
+# "site_mode": "html_wp" → src/<folder_wp>_theme/ is the theme, the rest of src/ goes next to WordPress.
+# "wp" (default) → src/ is the theme and nothing below changes. Wrong settings stop here.
+LAYOUT_TOOL="$SCRIPT_DIR/../../scripts/site-layout.js"
+SITE_MODE=$(DEPLOY_ENV="$ENVIRONMENT" node "$LAYOUT_TOOL" mode)
+
 THEME_NAME=$(jq -r 'if .theme_name and .theme_name != "" then .theme_name else "original-theme" end' deploy-config.json)
 echo "🎨 Local theme: $THEME_NAME (deployed to: $PROJECT_DIR)"
 
@@ -186,7 +191,14 @@ IS_FIRST_DEPLOY=false
 
 # 🛡️ Ownership lock: never deploy over a folder that belongs to another repository.
 echo "🔗 Checking the server..."
-if $SSH_CMD "[ -d \"$TARGET_DIR\" ]"; then
+TARGET_CHECK=0
+$SSH_CMD "[ -d \"$TARGET_DIR\" ]" || TARGET_CHECK=$?
+if [ "$TARGET_CHECK" -gt 1 ]; then
+    # 255 = the connection failed. Never treat that as "the folder does not exist".
+    echo "❌ ABORTED: could not check [$TARGET_DIR] on the server (ssh exit code $TARGET_CHECK). Nothing was changed."
+    exit 1
+fi
+if [ "$TARGET_CHECK" -eq 0 ]; then
     LOCK_CONTENT=$($SSH_CMD "cat \"$REMOTE_META_DIR/.repo_lock\" 2>/dev/null || cat \"$TARGET_DIR/.deploy/.repo_lock\" 2>/dev/null || true")
 
     if [ -z "$LOCK_CONTENT" ]; then
@@ -204,6 +216,15 @@ if $SSH_CMD "[ -d \"$TARGET_DIR\" ]"; then
 else
     echo "ℹ️ Target folder does not exist yet: first deploy."
     IS_FIRST_DEPLOY=true
+fi
+
+# html_wp: index.php at the site root will load $FOLDER_WP/, so WordPress must already be there.
+# Stops before anything is written when the folder was renamed or the first upload was interrupted.
+if [ "$SITE_MODE" = html_wp ] && [ "$IS_FIRST_DEPLOY" = false ] && ! $SSH_CMD "[ -f \"$TARGET_WP_DIR/wp-load.php\" ]"; then
+    echo "❌ ABORTED: WordPress was not found in [$TARGET_WP_DIR]. Nothing was changed."
+    echo "   👉 If \"folder_wp\" was changed, use the name of the WordPress folder on the server."
+    echo "   👉 If the first upload was interrupted, remove [$TARGET_DIR] on the server and deploy again."
+    exit 1
 fi
 
 if [ "$DRY_RUN" = true ] && [ "$IS_FIRST_DEPLOY" = true ]; then
@@ -288,6 +309,18 @@ else
         done
         echo "✅ Plugin rsync complete."
     fi
+
+    # ── html_wp: built files outside WordPress. New and changed files only (compared by content).
+    #    Nothing is deleted on the server, and permissions of existing files are kept.
+    if [ "$SITE_MODE" = html_wp ]; then
+        echo "⬆️ Rsync site files outside WordPress → $TARGET_DIR (never deleted on the server)..."
+        DEPLOY_ENV="$ENVIRONMENT" node "$LAYOUT_TOOL" list0 > /tmp/_site_files
+        if [ -s /tmp/_site_files ]; then
+            rsync -vzc "${RSYNC_DRY[@]}" --from0 --files-from=/tmp/_site_files -e "$RSYNC_SSH" "$SOURCE_FOLDER/" "$SSH_USER@$SSH_HOST:$TARGET_DIR/"
+        fi
+        rm -f /tmp/_site_files
+        echo "✅ Site files rsync complete."
+    fi
 fi
 
 if [ "$DRY_RUN" = true ]; then
@@ -356,6 +389,22 @@ else
 fi
 rm -f /tmp/_server_htaccess /tmp/_server_htaccess_old /tmp/_auth_block /tmp/_wp_rules
 
+
+# ==========================================
+# HTML_WP: the structure on the server
+# ==========================================
+if [ "$SITE_MODE" = html_wp ]; then
+    echo ""
+    echo "🔎 Checking the structure on the server..."
+    for file in "index.php" ".htaccess" "$FOLDER_WP/wp-load.php" "$FOLDER_WP/wp-content/themes/$THEME_NAME/style.css"; do
+        if $SSH_CMD "[ -f \"$TARGET_DIR/$file\" ]"; then
+            echo "   ✅ $PROJECT_DIR/$file"
+        else
+            echo "   ❌ $PROJECT_DIR/$file is missing"
+            DEPLOY_FAILED=1
+        fi
+    done
+fi
 
 # ==========================================
 # MAILFORM PRO (CGI): permissions and interpreter check

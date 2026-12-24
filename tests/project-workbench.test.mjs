@@ -20,13 +20,13 @@ const outDir = mkdtempSync(join(root, '.wb-out-'));
 process.env.WORKBENCH_OUT_DIR = relative(root, outDir);
 nodeTest.after(() => rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
-const { WORKBENCH_DIR, WORKBENCH_LAYOUT_DIR, WORKBENCH_OUT_DIR, USE_SCSS } = await import('../scripts/tools/config.js');
+const { WORKBENCH_DIR, WORKBENCH_LAYOUT_DIR, WORKBENCH_OUT_DIR, USE_WORKBENCH } = await import('../scripts/tools/config.js');
 
 // The Workbench is built from SCSS. With "use_scss": false in deploy-config.json the project
-// does not use it, so these checks are skipped instead of failing.
-const test = USE_SCSS
+// does not use it, and it is off with "site_mode": "html_wp": these checks are skipped.
+const test = USE_WORKBENCH
   ? nodeTest
-  : (name) => nodeTest(name, { skip: '"use_scss": false — the Workbench is not used in this project' }, () => {});
+  : (name) => nodeTest(name, { skip: 'the Workbench is not used in this project ("use_scss": false or "site_mode": "html_wp")' }, () => {});
 const { buildWorkbench, cleanWorkbench } = await import('../scripts/builders/workbench.js');
 const { getRegistry } = await import('../scripts/tools/component-service.js');
 

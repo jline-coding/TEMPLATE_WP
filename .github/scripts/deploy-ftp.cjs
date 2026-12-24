@@ -336,7 +336,8 @@ function resolveServerPaths(serverInfo) {
  * Map changed files in src/ to their paths in public/.
  * Returns the list of files to upload from the build output.
  */
-function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
+function mapSrcChangesToTheme(diffLines, sourceFolder, themeName, themeSource = 'src') {
+    const prefix = `${themeSource}/`;
     const themeOutputDir = path.join(sourceFolder, 'wp-content', 'themes', themeName);
     const result = { upload: [], delete: [], scssChanged: false };
 
@@ -350,8 +351,8 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
             const oldSrc = parts[1];
             const newSrc = parts[2];
 
-            if (oldSrc.startsWith('src/')) {
-                const oldRel = oldSrc.substring(4); // Strip 'src/'
+            if (oldSrc.startsWith(prefix)) {
+                const oldRel = oldSrc.substring(prefix.length); // Strip 'src/'
                 result.delete.push(oldRel);
             }
             srcPath = newSrc;
@@ -359,9 +360,9 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName) {
             srcPath = parts[1];
         }
 
-        if (!srcPath || !srcPath.startsWith('src/')) continue;
+        if (!srcPath || !srcPath.startsWith(prefix)) continue;
 
-        const srcRel = srcPath.substring(4); // Strip 'src/'
+        const srcRel = srcPath.substring(prefix.length); // Strip 'src/'
 
         // Check if SCSS changed → all CSS must be uploaded
         if (srcRel.startsWith('assets/scss/') || srcRel.endsWith('.scss')) {
@@ -448,6 +449,30 @@ async function applyMailformproPermissions(client, ftpRoot, localDir, remoteDir,
     return { total: plan.length, failed };
 }
 
+/**
+ * html_wp: uploads the built files outside WordPress. Nothing is deleted on the server.
+ * Only files changed since the last deploy are sent; everything when that is unknown.
+ */
+async function uploadSiteFiles(client, { localDir, files, changed, targetDir, ftpRoot }) {
+    const uploads = changed || files;
+    console.log('');
+    console.log(`🗂️ Site files outside WordPress: uploading ${uploads.length} of ${files.length} (${changed ? 'changed since the last deploy' : 'full upload'})...`);
+    const readyDirs = new Set();
+    for (const rel of uploads) {
+        const remoteFile = `${targetDir}/${rel}`;
+        const remoteDir = path.posix.dirname(remoteFile);
+        if (!readyDirs.has(remoteDir)) {
+            await client.cd(ftpRoot);
+            await client.ensureDir(remoteDir);
+            await client.cd(ftpRoot);
+            readyDirs.add(remoteDir);
+        }
+        await client.uploadFrom(path.join(localDir, rel), remoteFile);
+        console.log(`   ⬆️ ${rel}`);
+    }
+    console.log('✅ Site files uploaded (never deleted on the server).');
+}
+
 async function runDeploy() {
     // ─── Determine environment ───
     const envName = process.env.DEPLOY_ENV || 'test';
@@ -507,6 +532,16 @@ async function runDeploy() {
     if (config.folder_wp && !/^[a-zA-Z0-9_-]+$/.test(config.folder_wp)) {
         console.error(`❌ FATAL: folder_wp name "${config.folder_wp}" IS INVALID!`);
         console.error(`   Allowed: letters, numbers, hyphens (-), underscores (_).`);
+        process.exit(1);
+    }
+
+    // ─── "site_mode": "html_wp" → src/<folder_wp>_theme/ is the theme, the rest of src/ goes next to WordPress ───
+    const siteTool = await import('../../scripts/site-layout.js');
+    let layout;
+    try {
+        layout = siteTool.resolveSiteLayout(fullConfig, { env: envName });
+    } catch (err) {
+        console.error(`❌ CONFIG ERROR [${envName}]: ${err.message}`);
         process.exit(1);
     }
 
@@ -573,8 +608,10 @@ async function runDeploy() {
 
         // 🛡️ LAYER 2: REPO LOCK (PREVENTS OVERWRITING THE WRONG ENVIRONMENT/PROJECT)
         let isFirstDeploy = false;
+        let targetExists = false;
         try {
             await client.cd(targetDir);
+            targetExists = true;
             const lockFileLocal = '/tmp/.repo_lock';
             
             try {
@@ -598,8 +635,29 @@ async function runDeploy() {
             console.log('✅ Ownership lock (.repo_lock) matches — safe.');
         } catch (err) {
             if (err.message && err.message.includes('SECURITY WARNING')) throw err;
+            // With html_wp the target is often an existing site: a first deploy would overwrite
+            // its pages and WordPress core, so stop here (the SSH deploy always does).
+            if (targetExists && layout.site) {
+                throw new Error(
+                    `❌ ABORTED: [${targetDir}] already exists on the server but its .repo_lock could not be read. Nothing was changed.\n` +
+                    `   👉 If this site belongs to this repository, create ${remoteMetaDir}/.repo_lock containing: ${process.env.GITHUB_REPO}:${envName}`
+                );
+            }
             isFirstDeploy = true;
             console.log('ℹ️ First deploy detected (or repo_lock missing) — running full setup.');
+        }
+
+        // html_wp: index.php at the site root loads this folder, so WordPress must already be there.
+        if (layout.site && !isFirstDeploy) {
+            await client.cd(ftpRoot);
+            const hasWordPress = await client.size(`${targetWpDir}/wp-load.php`).then(() => true, () => false);
+            if (!hasWordPress) {
+                throw new Error(
+                    `❌ ABORTED: WordPress was not found in [${targetWpDir}]. Nothing was changed.\n` +
+                    `   👉 If "folder_wp" was changed, use the name of the WordPress folder on the server.\n` +
+                    `   👉 If the first upload was interrupted, remove [${targetDir}] on the server and deploy again.`
+                );
+            }
         }
 
         // ════════════════════════════════════════
@@ -917,9 +975,15 @@ async function runDeploy() {
                     console.log('ℹ️ Only 1 commit — uploading the full theme...');
                     await uploadDirectory(client, themeLocalDir, themeRemoteDir, ftpRoot);
                     console.log('✅ Done!');
+                } else if (layout.site && lastDeployRef === 'HEAD~1') {
+                    // html_wp without deploy history (.repo_lock added by hand): the server theme is
+                    // unknown, so send every theme file. Server-side form data stays protected below.
+                    console.log('ℹ️ No deploy history — uploading the full theme...');
+                    diffOutput = execSync(`git -c core.quotepath=off ls-files -- ${layout.themeSource}/`, { maxBuffer: 64 * 1024 * 1024 })
+                        .toString().trim().split('\n').filter(Boolean).map((file) => `A\t${file}`).join('\n');
                 } else {
                     // Diff on src/ — compared with the previous deploy
-                    diffOutput = execSync(`git diff --name-status ${lastDeployRef} HEAD -- src/`).toString().trim();
+                    diffOutput = execSync(`git diff --name-status ${lastDeployRef} HEAD -- ${layout.themeSource}/`).toString().trim();
                 }
             } catch (gitErr) {
                 console.error(`⚠️ Git diff failed: ${gitErr.message}`);
@@ -941,7 +1005,7 @@ async function runDeploy() {
                 // If only config/scripts changed → no theme deploy needed
                 const hasNonSrcChanges = otherDiff.split('\n').some(line => {
                     const filePath = line.split(/\t/)[1] || '';
-                    return !filePath.startsWith('src/') &&
+                    return !filePath.startsWith(`${layout.themeSource}/`) &&
                            !filePath.startsWith('.github/') &&
                            !filePath.startsWith('scripts/') &&
                            filePath !== 'package.json' &&
@@ -962,7 +1026,7 @@ async function runDeploy() {
 
             // Map src/ changes → theme output
             const diffLines = diffOutput.split('\n').filter(Boolean);
-            const changes = mapSrcChangesToTheme(diffLines, sourceWpDir, themeName);
+            const changes = mapSrcChangesToTheme(diffLines, sourceWpDir, themeName, layout.themeSource);
 
             let uploadCount = 0;
             let deleteCount = 0;
@@ -1061,6 +1125,17 @@ async function runDeploy() {
                     }
                     console.log(`✅ Uploaded ${pluginUploadCount} plugins!`);
                 }
+            }
+
+            if (layout.site) {
+                const lastSha = lastDeployRef === 'HEAD~1' ? '' : lastDeployRef;
+                await uploadSiteFiles(client, {
+                    localDir: config.source_folder,
+                    files: siteTool.listSiteFiles(layout, { useScss: siteTool.usesScss(fullConfig) }).outputs,
+                    changed: siteTool.changedSiteFiles(fullConfig, lastSha, { env: envName, useScss: siteTool.usesScss(fullConfig) }),
+                    targetDir,
+                    ftpRoot,
+                });
             }
         }
 

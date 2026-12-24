@@ -7,6 +7,7 @@
 #  Output:
 #    → GitHub Release "theme_name v1.0.0"
 #    → Attach theme_name.zip (theme only, no WP core)
+#    → Attach theme_name_static_v1.0.0.zip (only with "site_mode": "html_wp": the files outside WordPress)
 # ═══════════════════════════════════════════════════════════════
 
 name: Release
@@ -86,7 +87,7 @@ jobs:
             echo "📌 Found previous release: $PREV_TAG"
             
             # Find the full ZIP name (exclude files containing diff_data)
-            FULL_ZIP=$(gh release view "$PREV_TAG" --json assets -q '.assets[].name | select(test("diff_data") | not) | select(endswith(".zip"))' | head -n 1)
+            FULL_ZIP=$(gh release view "$PREV_TAG" --json assets -q '.assets[].name | select(test("diff_data") | not) | select(endswith("_static_'"$PREV_TAG"'.zip") | not) | select(endswith(".zip"))' | head -n 1)
             
             if [ -n "$FULL_ZIP" ]; then
               echo "⬇️ Downloading: $FULL_ZIP"
@@ -159,6 +160,18 @@ jobs:
           ZIP_SIZE=$(du -h "$ZIP_NAME" | cut -f1)
           echo "📦 File: $ZIP_NAME ($ZIP_SIZE)"
 
+      - name: 🗂️ Create ZIP of the files outside WordPress (only with site_mode html_wp)
+        run: |
+          node scripts/site-layout.js list > /tmp/_site_files
+          if [ ! -s /tmp/_site_files ]; then
+            echo "ℹ️ No files outside WordPress: no static ZIP."
+            exit 0
+          fi
+          SOURCE_FOLDER=$(jq -r '.source_folder // "public"' deploy-config.json)
+          STATIC_ZIP="${THEME_NAME}_static_${TAG_NAME}.zip"
+          ( cd "$SOURCE_FOLDER" && zip -q "$GITHUB_WORKSPACE/$STATIC_ZIP" -@ < /tmp/_site_files )
+          echo "📦 File: $STATIC_ZIP ($(du -h "$STATIC_ZIP" | cut -f1))"
+
       - name: 🚀 Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -175,6 +188,7 @@ jobs:
             1. Download the **`.zip`** file under **Assets**
                - **`${{ env.THEME_NAME }}_${{ env.TAG_NAME }}.zip`**: The complete theme source code (full version). *Can be installed directly via Upload Theme in WordPress Admin.*
                - **`${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip`** *(if present)*: Only the files changed or added since the previous release. Use it to overwrite via FTP.
+               - **`${{ env.THEME_NAME }}_static_${{ env.TAG_NAME }}.zip`** *(if present)*: The static pages placed next to WordPress. Upload its contents to the site root. It never contains `index.php` or `.htaccess`.
             2. Extract and hand over to the client (if needed).
             > ⚠️ **Note:** The ZIP contains only the clean built theme code, without WordPress core or plugins.
 
@@ -183,11 +197,13 @@ jobs:
             1. 下記の **Assets** から **`.zip`** ファイルをダウンロードしてください。
                - **`${{ env.THEME_NAME }}_${{ env.TAG_NAME }}.zip`**: テーマの全てのクリーンなソースコードが含まれています（フルバージョン）。*WordPress管理画面の「テーマのアップロード」から直接インストール可能です。*
                - **`${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip`** *(ある場合)*: 前回のリリース以降に修正・追加されたファイルのみが含まれています（差分データ）。FTPでの上書きアップロードに使用します。
+               - **`${{ env.THEME_NAME }}_static_${{ env.TAG_NAME }}.zip`** *(ある場合)*: WordPress の外側に置く静的ページです。中身をサイトのルートにアップロードしてください。`index.php` と `.htaccess` は含まれません。
             2. 解凍して、お客様に納品してください（必要な場合）。
             > ⚠️ **注意:** ZIPファイルには、ビルド済みのクリーンなテーマコードのみが含まれており、WordPressコアやプラグインは含まれていません。
           files: |
             ${{ env.ZIP_NAME }}
             ${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip
+            ${{ env.THEME_NAME }}_static_${{ env.TAG_NAME }}.zip
           draft: false
           prerelease: false
         env:

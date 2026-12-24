@@ -19,6 +19,7 @@ import {
   WORKBENCH_SCSS_DIR, WORKBENCH_LAYOUT_DIR,
   CLIENT_SCSS_DIR, CLIENT_LAYOUT_DIR
 } from '../tools/config.js';
+import { SITE_MODE } from '../tools/config.js';
 import { ensureDir } from '../tools/utils.js';
 import { safeRmDirSync, getDevSessionToken } from '../tools/safety.js';
 import { syncSnippets } from '../sync-snippets.js';
@@ -189,6 +190,11 @@ export function buildWorkbenchScss() {
 }
 
 async function buildWorkbenchInternal(options = {}) {
+  if (SITE_MODE) {
+    cleanWorkbench();
+    return;
+  }
+
   // Only build workbench in watch / dev mode unless explicitly forced!
   if (!isWatch && !options.force) {
     cleanWorkbench();

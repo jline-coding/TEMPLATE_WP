@@ -7,6 +7,7 @@
  *   - the theme folder is missing, or WordPress would not recognise it (style.css header, index.php)
  *   - secrets or tooling are inside the theme: .env files, SSH keys, __workbench, node_modules, .git
  *   - .env files or SSH keys inside the plugins folder
+ *   - with "site_mode": "html_wp": index.php, WordPress or a page is not where it must be
  * Everything else is a warning (printed, never blocking). PHP code is the developer's own
  * responsibility, so PHP findings never block a deploy:
  *   - PHP syntax errors (checked with the PHP CLI when available), require/include of a missing file
@@ -18,6 +19,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { dirname, extname, join, relative, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
+import { checkBuiltSite, loadSiteLayout } from './site-layout.js';
+import { USE_SCSS } from './tools/config.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -139,8 +142,11 @@ function readConfig() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const paths = resolveOutputPaths(readConfig());
+  const config = readConfig();
+  const layout = loadSiteLayout();
+  const paths = resolveOutputPaths({ ...config, folder_wp: layout.folderWp });
   const { errors, warnings } = verifyOutput(paths);
+  errors.push(...checkBuiltSite(layout, { outDir: resolve(ROOT, config.source_folder || 'public'), useScss: USE_SCSS }));
   const inCi = process.env.GITHUB_ACTIONS === 'true';
   for (const w of warnings) console.log(inCi ? `::warning::${w}` : `⚠️  ${w}`);
   for (const e of errors) console.log(inCi ? `::error::${e}` : `❌ ${e}`);

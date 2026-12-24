@@ -18,7 +18,7 @@
     "export": "node scripts/export-selection.js",
     "restore:src": "node scripts/tools/restore-src.js",
     "test": "node --test tests/*.test.mjs",
-    "test:template": "node --test tests/environment.test.mjs tests/workbench.test.mjs tests/template-regressions.test.mjs tests/block-editor.test.mjs tests/verify-output.test.mjs",
+    "test:template": "node --test tests/environment.test.mjs tests/workbench.test.mjs tests/template-regressions.test.mjs tests/block-editor.test.mjs tests/verify-output.test.mjs tests/site-layout.test.mjs",
     "test:project": "node --test tests/environment.test.mjs tests/project-*.test.mjs",
     "verify:output": "node scripts/verify-output.js"
   },
