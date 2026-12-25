@@ -12,12 +12,13 @@ try {
   if (existsSync(wpConfigPath)) {
     configData = JSON.parse(readFileSync(wpConfigPath, 'utf8'));
   } else if (existsSync(deployConfigPath)) {
-    configData = JSON.parse(readFileSync(deployConfigPath, 'utf8'));
+    configData = currentConfig(ROOT); // with "sites": the site in DEPLOY_SITE, or the first one
   }
 } catch (e) { /* ignore */ }
 
 import { assertSafeOutputDir } from './safety.js';
 import { resolveSiteLayout } from '../site-layout.js';
+import { currentConfig } from '../site-config.js';
 
 // "site_mode": "wp" → src/ is the theme. "html_wp" → the theme is src/<folder_wp>_theme/ and the
 // rest of src/ is the site around WordPress. Wrong settings are reported by the build.
@@ -40,8 +41,8 @@ export const USE_WEBP = readFlag(configData && configData.use_webp, true);
 // "use_scss": false → no SCSS compile: write plain CSS in src/assets/css/ (copied as is).
 // The Workbench needs SCSS, so it is not built in that mode.
 export const USE_SCSS = readFlag(configData && configData.use_scss, true);
-// The Workbench previews a theme in src/ with its SCSS, so it is off with "site_mode": "html_wp" too.
-export const USE_WORKBENCH = USE_SCSS && !SITE_MODE;
+// The Workbench previews a theme in src/ with its SCSS, so it is off with "site_mode": "html_wp" and "sites" too.
+export const USE_WORKBENCH = USE_SCSS && !SITE_MODE && !(configData && configData.site);
 
 export const SOURCE_FOLDER = (configData && (configData.source_folder_name || configData.source_folder))
   ? String(configData.source_folder_name || configData.source_folder).replace(/^\/+|\/+$/g, '')
@@ -150,7 +151,7 @@ try {
 
 // Auto-compute PROXY_URL from project_dir if not explicitly set
 if (!PROXY_URL && configData && configData.project_dir) {
-  PROXY_URL = `${configData.project_dir}.test`;
+  PROXY_URL = `${configData.project_dir.split('/')[0]}.test`; // "sites" append their path
 }
 
 export const isRenew = MODE === 'renew';

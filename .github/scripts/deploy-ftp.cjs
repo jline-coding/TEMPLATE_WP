@@ -15,15 +15,16 @@ const isPluginRuntimeData = (rel) => /(^|\/)(tmp|cache|logs|uploads|backups)(\/|
 // ─────────────────────────────────────────────
 
 /**
- * HTTP GET with redirect support (http→https)
+ * HTTP GET with redirect support (http→https). "auth" ("user:password") is sent to the first host only.
  */
-function httpGet(url, maxRedirects = 5) {
+function httpGet(url, maxRedirects = 5, auth = '') {
     return new Promise((resolve, reject) => {
         const mod = require(url.startsWith('https') ? 'https' : 'http');
-        const req = mod.get(url, { timeout: 120000, rejectUnauthorized: false }, (res) => {
+        const req = mod.get(url, { timeout: 120000, rejectUnauthorized: false, ...(auth ? { auth } : {}) }, (res) => {
             if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location && maxRedirects > 0) {
                 console.log(`   ↪️ Redirect → ${res.headers.location.split('?')[0]}`);
-                return httpGet(res.headers.location, maxRedirects - 1).then(resolve).catch(reject);
+                const next = new URL(res.headers.location, url);
+                return httpGet(next.href, maxRedirects - 1, next.hostname === new URL(url).hostname ? auth : '').then(resolve).catch(reject);
             }
             let data = '';
             res.on('data', chunk => data += chunk);
@@ -372,8 +373,9 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName, themeSource = 
         if (status === 'D') {
             // File deleted
             let delPath = srcRel;
-            // Image JPG/PNG → delete the matching .webp file
+            // Image JPG/PNG → also delete the matching .webp file (with "use_webp": false there is none)
             if (/\.(jpg|jpeg|png)$/i.test(delPath) && delPath.startsWith('assets/images/')) {
+                result.delete.push(delPath);
                 delPath = delPath.replace(/\.(jpg|jpeg|png)$/i, '.webp');
             }
             // SCSS → delete the matching CSS (if it is an entry file)
@@ -388,9 +390,10 @@ function mapSrcChangesToTheme(diffLines, sourceFolder, themeName, themeSource = 
             // SCSS → CSS (handled separately when scssChanged)
             if (srcRel.startsWith('assets/scss/')) continue;
 
-            // Image JPG/PNG → WebP
+            // Image JPG/PNG → WebP (with "use_webp": false the image itself is in the build)
             if (/\.(jpg|jpeg|png)$/i.test(outRel) && outRel.startsWith('assets/images/')) {
-                outRel = outRel.replace(/\.(jpg|jpeg|png)$/i, '.webp');
+                const webp = outRel.replace(/\.(jpg|jpeg|png)$/i, '.webp');
+                if (fs.existsSync(path.join(themeOutputDir, webp))) outRel = webp;
             }
 
             const outFile = path.join(themeOutputDir, outRel);
@@ -489,7 +492,17 @@ async function runDeploy() {
         process.exit(1);
     }
 
-    const fullConfig = JSON.parse(fs.readFileSync('deploy-config.json', 'utf8'));
+    // With "sites" in deploy-config.json, DEPLOY_SITE names the site to deploy, and project_dir and
+    // source_folder already include its path ("my-project/recruit", "public/recruit").
+    const siteConfig = await import('../../scripts/site-config.js');
+    let fullConfig;
+    try {
+        fullConfig = siteConfig.deployConfig(process.cwd());
+    } catch (err) {
+        console.error(`❌ CONFIG ERROR: ${err.message}`);
+        process.exit(1);
+    }
+    if (fullConfig.site) console.log(`🌐 Site: ${fullConfig.site.name}`);
 
     if (!fullConfig[envName]) {
         console.error(`❌ ERROR: No configuration for environment "${envName}" in deploy-config.json!`);
@@ -522,7 +535,7 @@ async function runDeploy() {
     }
 
     // 🛡️ LAYER 1: PATH TRAVERSAL PROTECTION
-    const isValidDir = /^[a-zA-Z0-9_-]+$/.test(config.project_dir);
+    const isValidDir = /^[a-zA-Z0-9_-]+(\/[a-zA-Z0-9_-]+)*$/.test(config.project_dir);
     if (!isValidDir) {
         console.error(`❌ FATAL: Project name "${config.project_dir}" IS INVALID!`);
         console.error(`   Allowed: letters, numbers, hyphens (-), underscores (_).`);
@@ -635,9 +648,9 @@ async function runDeploy() {
             console.log('✅ Ownership lock (.repo_lock) matches — safe.');
         } catch (err) {
             if (err.message && err.message.includes('SECURITY WARNING')) throw err;
-            // With html_wp the target is often an existing site: a first deploy would overwrite
+            // With html_wp or "sites" the target is often an existing site: a first deploy would overwrite
             // its pages and WordPress core, so stop here (the SSH deploy always does).
-            if (targetExists && layout.site) {
+            if (targetExists && (layout.site || fullConfig.site)) {
                 throw new Error(
                     `❌ ABORTED: [${targetDir}] already exists on the server but its .repo_lock could not be read. Nothing was changed.\n` +
                     `   👉 If this site belongs to this repository, create ${remoteMetaDir}/.repo_lock containing: ${process.env.GITHUB_REPO}:${envName}`
@@ -802,7 +815,8 @@ async function runDeploy() {
             // 3e. Call over HTTP to extract
             let serverExtractedDir = '';
             try {
-                const extractResult = await httpGet(extractUrl);
+                // A site inside another one is already behind the Basic Auth of its parent
+                const extractResult = await httpGet(extractUrl, 5, hasBasicAuth ? `${config.basic_auth.username}:${config.basic_auth.password}` : '');
 
                 if (extractResult.body && extractResult.body.startsWith('OK')) {
                     console.log('✅ Extracted! (zip + script removed themselves)');
@@ -983,7 +997,7 @@ async function runDeploy() {
                         .toString().trim().split('\n').filter(Boolean).map((file) => `A\t${file}`).join('\n');
                 } else {
                     // Diff on src/ — compared with the previous deploy
-                    diffOutput = execSync(`git diff --name-status ${lastDeployRef} HEAD -- ${layout.themeSource}/`).toString().trim();
+                    diffOutput = execSync(`git -c core.quotepath=off diff --name-status ${lastDeployRef} HEAD -- ${layout.themeSource}/`).toString().trim();
                 }
             } catch (gitErr) {
                 console.error(`⚠️ Git diff failed: ${gitErr.message}`);
@@ -996,7 +1010,7 @@ async function runDeploy() {
                 console.log('ℹ️ No changes in src/ — checking other files...');
 
                 // Check for changes in deploy-config, scripts, etc.
-                const otherDiff = execSync(`git diff --name-status ${lastDeployRef} HEAD`).toString().trim();
+                const otherDiff = execSync(`git -c core.quotepath=off diff --name-status ${lastDeployRef} HEAD`).toString().trim();
                 if (!otherDiff) {
                     console.log('ℹ️ No changes.');
                     // Still need to check plugins before returning
@@ -1086,15 +1100,13 @@ async function runDeploy() {
             console.log(`📊 Result: ${uploadCount} uploaded, ${deleteCount} deleted, ${skipCount} protected.`);
             console.log('✅ Theme update complete!');
 
-            // ── Upload Plugins (only plugins managed in the plugins/ source) ──
-            const pluginsSrcDir = path.resolve('plugins');
+            // ── Upload Plugins (only the ones in plugins/ and dev_plugins/) ──
             const pluginsLocalDir = path.join(sourceWpDir, 'wp-content', 'plugins');
             const pluginsRemoteDir = `${targetWpDir}/wp-content/plugins`;
 
-            if (fs.existsSync(pluginsSrcDir) && fs.existsSync(pluginsLocalDir)) {
-                // List the plugins we manage (top-level entries in plugins/)
-                const managedPlugins = fs.readdirSync(pluginsSrcDir, { withFileTypes: true })
-                    .map(e => e.name);
+            if (fs.existsSync(pluginsLocalDir)) {
+                const { managedPlugins: listManaged } = await import('../../scripts/site-plugins.js');
+                const managedPlugins = listManaged(fullConfig);
 
                 if (managedPlugins.length > 0) {
                     console.log('');

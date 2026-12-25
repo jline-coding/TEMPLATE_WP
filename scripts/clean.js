@@ -1,9 +1,11 @@
 /**
  * clean.js — Remove the theme output from public folder (keeps WP core intact)
  */
-import { resolve, dirname, basename } from 'path';
+import './tools/each-site.js'; // first: with "sites", runs this command for every site
+import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync, rmSync, readFileSync } from 'fs';
+import { existsSync, rmSync } from 'fs';
+import { currentConfig } from './site-config.js';
 import { loadSiteLayout } from './site-layout.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -11,24 +13,13 @@ const ROOT = resolve(__dirname, '..');
 
 // Read theme_name from deploy-config.json (sync with build.js)
 function resolveProjectName() {
-  const defaultTheme = "original-theme";
-  try {
-    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-    if (config.theme_name && config.theme_name.trim() !== '') {
-      return config.theme_name.trim();
-    }
-  } catch { /* fallback */ }
-  return defaultTheme;
+  const config = currentConfig();
+  return (config.theme_name && config.theme_name.trim()) || 'original-theme';
 }
 // Read source_folder from deploy-config.json
 function resolveSourceFolder() {
-  try {
-    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-    if (config.source_folder && config.source_folder.trim() !== '') {
-      return config.source_folder.trim();
-    }
-  } catch { /* fallback */ }
-  return 'public';
+  const config = currentConfig();
+  return (config.source_folder && config.source_folder.trim()) || 'public';
 }
 
 const PROJECT_NAME = resolveProjectName();

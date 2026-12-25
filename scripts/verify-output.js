@@ -11,14 +11,17 @@
  * Everything else is a warning (printed, never blocking). PHP code is the developer's own
  * responsibility, so PHP findings never block a deploy:
  *   - PHP syntax errors (checked with the PHP CLI when available), require/include of a missing file
+ *   - a child theme ("Template:" in style.css) whose parent theme is not in the built WordPress
  *   - no stylesheet in the theme, empty CSS or JS files, source files (.scss, .ejs, .map) outside vendor/
  *
  * Usage: node scripts/verify-output.js
  */
+import './tools/each-site.js'; // first: with "sites", runs this command for every site
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { dirname, extname, join, relative, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
+import { currentConfig } from './site-config.js';
 import { checkBuiltSite, loadSiteLayout } from './site-layout.js';
 import { USE_SCSS } from './tools/config.js';
 
@@ -54,6 +57,13 @@ export function resolveOutputPaths(config, root = ROOT) {
   };
 }
 
+/** Folder name of the parent theme ("Template:" in style.css), or '' when it is not a child theme. */
+export function parentTheme(themeDir) {
+  const style = join(themeDir, 'style.css');
+  if (!existsSync(style)) return '';
+  return readFileSync(style, 'utf8').slice(0, 8192).match(/^[ \t/*#@]*Template\s*:[ \t]*([a-zA-Z0-9_-]+)[ \t*/]*$/im)?.[1] || '';
+}
+
 function findPhp(php) {
   return spawnSync(php, ['-n', '-v'], { encoding: 'utf8' }).status === 0;
 }
@@ -72,6 +82,10 @@ export function verifyOutput({ themeDir, pluginsDir, theme }, { php = process.en
   if (!existsSync(styleCss)) errors.push('style.css is missing: WordPress will not recognise the theme.');
   else if (!/^[ \t\/*#@]*Theme Name\s*:/im.test(readFileSync(styleCss, 'utf8').slice(0, 8192))) {
     errors.push('style.css has no "Theme Name:" header: WordPress will not recognise the theme.');
+  }
+  const parent = parentTheme(themeDir);
+  if (parent && !existsSync(join(dirname(themeDir), parent, 'style.css'))) {
+    warnings.push(`The parent theme "${parent}" is not in the build: it must already be installed on the server.`);
   }
   if (!existsSync(join(themeDir, 'index.php'))) errors.push('index.php is missing: WordPress requires it in every theme.');
 
@@ -133,16 +147,8 @@ export function verifyOutput({ themeDir, pluginsDir, theme }, { php = process.en
   return { errors, warnings };
 }
 
-function readConfig() {
-  try {
-    return JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const config = readConfig();
+  const config = currentConfig();
   const layout = loadSiteLayout();
   const paths = resolveOutputPaths({ ...config, folder_wp: layout.folderWp });
   const { errors, warnings } = verifyOutput(paths);

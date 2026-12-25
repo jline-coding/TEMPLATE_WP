@@ -4,7 +4,10 @@
 #  Triggers:
 #    push master  → production config → deploy
 #    push staging → test config       → deploy
-#    workflow_dispatch → choose the environment manually
+#    workflow_dispatch → choose the environment (and the site) manually
+#
+#  With "sites" in deploy-config.json every site is its own job, one after another
+#  (parents first): a failed site stops the ones after it.
 # ═══════════════════════════════════════════════════════════════
 
 name: Deploy
@@ -21,6 +24,10 @@ on:
           - production
           - test
         default: test
+      site:
+        description: 'Site name in deploy-config.json "sites" (main, recruit, ...), or all'
+        type: string
+        default: all
       dry_run:
         description: 'SSH only: list what would change on the server without writing anything'
         type: boolean
@@ -31,8 +38,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  sites:
     runs-on: ubuntu-latest
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v5
+
+      - name: 🌐 List the sites
+        id: list
+        run: |
+          NAMES=$(node scripts/site-config.js names "$SITE")
+          echo "Sites: $NAMES"
+          echo "names=$NAMES" >> "$GITHUB_OUTPUT"
+        env:
+          SITE: ${{ inputs.site || 'all' }}
+
+  deploy:
+    needs: sites
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        site: ${{ fromJSON(needs.sites.outputs.names) }}
+    env:
+      DEPLOY_SITE: ${{ matrix.site }}
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v5
@@ -63,10 +95,12 @@ jobs:
             exit 0
           fi
 
-          # Read deploy-config.json
-          DEPLOY_METHOD=$(jq -r ".${ENVIRONMENT}.deploy_method // \"ssh\"" deploy-config.json)
-          SERVER_NAME=$(jq -r ".${ENVIRONMENT}.server // empty" deploy-config.json | tr 'a-z' 'A-Z')
-          BUILD_CMD=$(jq -r '.build_command // "npm run build"' deploy-config.json)
+          # Read deploy-config.json (the settings of this site)
+          SITE_CONFIG="$RUNNER_TEMP/site-config.json"
+          node scripts/site-config.js resolve > "$SITE_CONFIG"
+          DEPLOY_METHOD=$(jq -r ".${ENVIRONMENT}.deploy_method // \"ssh\"" "$SITE_CONFIG")
+          SERVER_NAME=$(jq -r ".${ENVIRONMENT}.server // empty" "$SITE_CONFIG" | tr 'a-z' 'A-Z')
+          BUILD_CMD=$(jq -r '.build_command // "npm run build"' "$SITE_CONFIG")
 
           # Enable the steps for the deploy_method
           if [[ "$DEPLOY_METHOD" == "ssh" ]]; then
@@ -110,7 +144,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: public
-          key: wp-public-v2-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
+          key: wp-public-v3-${{ matrix.site }}-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
 
       # Only what is uploaded is checked: the build must succeed, then the built theme is
       # checked before upload. Template and Workbench tests run locally with npm test.

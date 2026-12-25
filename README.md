@@ -69,6 +69,7 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
 | `theme_name` | 出力される WordPress テーマのディレクトリ名を指定します（例: `original-theme`）。 |
 | `project_dir` | サーバー上に Web サイトのコードを格納するために自動生成されるターゲットのディレクトリ名です（例: `task01`, `template_jline_wp`...）。 |
 | `site_mode` | (任意) `"wp"`（既定）: `src/` がテーマの通常の WordPress サイト。`"html_wp"`: `src/` に HTML サイト、`src/<folder_wp>_theme/` にテーマを置く構成。[詳細](#site-ja) |
+| `sites` | (任意) 1 つのリポジトリで独立した WordPress を複数管理する場合に使用します。[詳細](#sites-ja) |
 | `folder_wp` | (任意) WordPress のインストール先サブディレクトリ名（例: `wp-bridge2026`, `wp`）。空文字、`false`、または未設定の場合はルート直下に配置されます（`project_dir/folder_wp`）。`"site_mode": "html_wp"` では必須です。 |
 | `source_folder` | サーバーにデプロイするビルド済みソースコードのディレクトリ名を指定します。 |
 | `build_command` | GitHub Actions がデプロイを開始する前に、WordPress コアのダウンロードとビルドを自動的に実行するためのコマンドです。引数を追加して特定の WP バージョンを指定することも可能です（例: `npm run wp:download -- --version=6.5.2`）。 |
@@ -105,6 +106,37 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
 - このモードでは Workbench は使えません。
 - **既に公開中のサイト**に `ssh`/`ftp` でデプロイする場合: サーバーに `.repo_lock` がないと停止します。バックアップ後、`<project_dir>/.deploy/.repo_lock`（`ftp_git` 設定時は `<ftp_git>/.deploy/<project_dir>/.repo_lock`）を作成し、`owner/repo:production` と 1 行で記入してください。以後 WordPress 本体は変更されません。**テーマフォルダは `src/wp_theme/` と同じ内容になり、サーバーだけにあるテーマファイルは削除されます。**
 
+<a id="sites-ja"></a>
+### 複数の WordPress を 1 つのリポジトリで管理する場合 (`"sites"`)
+```json
+"project_dir": "my-project",
+"source_folder": "public",
+"sites": {
+  "/":        { "theme_name": "main-theme", "site_mode": "html_wp", "folder_wp": "wp" },
+  "/recruit": { "theme_name": "wp", "site_mode": "html_wp", "folder_wp": "wp" },
+  "/word":    { "theme_name": "twentyseventeen_child", "site_mode": "wp", "folder_wp": "" }
+},
+"production": { ... },
+"test": { ... }
+```
+
+`sites` のキーはサイトの URL パスです。サイトごとに WordPress 本体・データベース・テーマ・プラグインが独立します。
+
+| サイト (名前) | ソース | ビルド結果 | サーバー | 管理画面 |
+|---|---|---|---|---|
+| `/` (`main`) | `src/wp_theme/` | `public/wp/` | `my-project/wp/` | `/wp/wp-admin/` |
+| `/recruit` (`recruit`) | `src/recruit/`, `src/recruit/wp_theme/` | `public/recruit/`, `public/recruit/wp/` | `my-project/recruit/` | `/recruit/wp/wp-admin/` |
+| `/word` (`word`) | `src/word/` (テーマそのもの) | `public/word/` | `my-project/word/` | `/word/wp-admin/` |
+
+- `sites` の外側の設定は全サイト共通です。サイト内に書いた設定が優先されます（`wp_version`, `use_webp`, `test`, `production` なども可）。サイト内の `project_dir` はサーバー上のフォルダをそのまま指定します。
+- コマンドは全サイトに対して実行されます。1 サイトだけの場合: `npm run build -- --site=recruit`（`clean`, `wp:download`, `verify:output`, `plugins:pull`, `start` も同じ）。`npm run link` のリンクは 1 つだけです。
+- プラグイン: `plugins/` の直下に置くと全サイトで使われ、`plugins/<名前>/` に置くとそのサイトだけで使われます（例: `plugins/recruit/contact-form-7/`）。両方にある場合はサイト専用のものが優先されます。`dev_plugins/` も同じです。`npm run plugins:pull` は `plugins/<名前>/` に取り込みます。
+- `/` の WordPress をサブフォルダなしで置く場合は、テーマを専用フォルダに移し `"source": "src/main"` のように指定します。
+- 子テーマの親テーマは `npm run wp:download` が wordpress.org から取得します。
+- `sites` に登録されていないテーマが静的ファイルの中にある場合、PHP ソースの公開を防ぐためビルドを停止します。
+- GitHub Actions はサイトごとにデプロイします（親サイトが先）。手動実行では `site` で 1 サイトだけ選べます。`.repo_lock` はサイトごとに `<project_dir>/<パス>/.deploy/` に必要です。
+- Workbench は使えません。
+
 ## 5. ローカル環境ファイル (`.env`) の設定
 `.env` ファイルは、開発者のローカル環境でプロジェクトを実行するために使用されます。
 
@@ -115,7 +147,12 @@ GitHub のデプロイとリリースが確認するのは、サーバーに送�
 | `PROXY_URL` | プロジェクトが稼働しているローカルサーバーの仮想 URL。BrowserSync がプロキシとして機能し、ライブリロードをサポートするために使用されます。 | **Laragon (Win)**: `my-project.test`<br>**XAMPP**: `localhost/my-project`<br>**MAMP**: `localhost:8888/my-project` |
 | `WEB_ROOT` | ローカルサーバーの Web ルートディレクトリ（root）への絶対物理パス。`npm run link` コマンドでルーティングを正常に作成するために必要です。 | **Laragon (Win)**: `C:\laragon\www`<br>**XAMPP (Win)**: `C:\xampp\htdocs`<br>**XAMPP (macOS)**: `/Applications/XAMPP/xamppfiles/htdocs`<br>**XAMPP (Linux)**: `/opt/lampp/htdocs`<br>**MAMP (macOS)**: `/Applications/MAMP/htdocs` |
 
-
+## 6. WordPress のプラグインをソースに取り込む
+ローカルの管理画面でインストール・更新したプラグインは `public/`（コミット対象外）にしかありません。`plugins/` に取り込んでコミットします。
+```bash
+npm run plugins:pull            # 取り込むプラグインを選択
+npm run plugins:pull -- --dry   # 差分の確認のみ（コピーしない）
+```
 
 ---
 
@@ -186,6 +223,7 @@ Deploy và release trên GitHub chỉ kiểm tra những gì được đẩy lê
 | `theme_name` | Tên thư mục theme WordPress sẽ được tạo ra và sử dụng cho dự án (ví dụ: `original-theme`). |
 | `project_dir` | Tên thư mục đích (thư mục gốc dự án) sẽ được hệ thống khởi tạo tự động để lưu trữ toàn bộ mã nguồn website trên máy chủ đích (ví dụ: `task01`, `template_jline_wp`...). |
 | `site_mode` | (Tùy chọn) `"wp"` (mặc định): site WordPress bình thường, `src/` là theme. `"html_wp"`: `src/` chứa site HTML, theme nằm ở `src/<folder_wp>_theme/`. [Chi tiết](#site-vi) |
+| `sites` | (Tùy chọn) Dùng khi một repository chứa nhiều WordPress độc lập. [Chi tiết](#sites-vi) |
 | `folder_wp` | (Tùy chọn) Tên thư mục con lưu trữ WordPress (ví dụ: `wp-bridge2026`, `wp`). Nếu để rỗng `""`, `false` hoặc không khai báo thì hệ thống lưu trữ trực tiếp tại thư mục gốc như cũ. Đường dẫn đích sẽ là `project_dir/folder_wp`. Bắt buộc khi dùng `"site_mode": "html_wp"`. |
 | `source_folder` | Chỉ định tên thư mục mã nguồn đã được biên dịch (build) để xuất bản lên máy chủ. |
 | `build_command` | Chuỗi lệnh tự động tải cấu trúc WordPress và biên dịch tài nguyên trước khi GitHub Action tiến hành triển khai. Có thể cài đặt phiên bản WP cụ thể bằng tham số (Ví dụ: bổ sung `npm run wp:download -- --version=6.5.2`). |
@@ -222,6 +260,37 @@ Thư mục theme luôn có tên `<folder_wp>_theme` (`"folder_wp": "wp"` → `sr
 - Chế độ này không dùng được Workbench.
 - **Site đang chạy sẵn** mà deploy bằng `ssh`/`ftp`: deploy sẽ dừng khi server chưa có `.repo_lock`. Hãy backup, rồi tạo `<project_dir>/.deploy/.repo_lock` (nếu có `ftp_git` thì là `<ftp_git>/.deploy/<project_dir>/.repo_lock`) với đúng một dòng `owner/repo:production`. Từ đó WordPress core không bị đụng tới. **Riêng thư mục theme sẽ giống hệt `src/wp_theme/`: file theme chỉ có trên server sẽ bị xóa.**
 
+<a id="sites-vi"></a>
+### Quản lý nhiều WordPress độc lập trong một repository (`"sites"`)
+```json
+"project_dir": "my-project",
+"source_folder": "public",
+"sites": {
+  "/":        { "theme_name": "main-theme", "site_mode": "html_wp", "folder_wp": "wp" },
+  "/recruit": { "theme_name": "wp", "site_mode": "html_wp", "folder_wp": "wp" },
+  "/word":    { "theme_name": "twentyseventeen_child", "site_mode": "wp", "folder_wp": "" }
+},
+"production": { ... },
+"test": { ... }
+```
+
+Key trong `sites` là đường dẫn URL của site. Mỗi site có WordPress core, database, theme và plugin riêng.
+
+| Site (tên) | Nguồn | Kết quả build | Trên server | Trang quản trị |
+|---|---|---|---|---|
+| `/` (`main`) | `src/wp_theme/` | `public/wp/` | `my-project/wp/` | `/wp/wp-admin/` |
+| `/recruit` (`recruit`) | `src/recruit/`, `src/recruit/wp_theme/` | `public/recruit/`, `public/recruit/wp/` | `my-project/recruit/` | `/recruit/wp/wp-admin/` |
+| `/word` (`word`) | `src/word/` (chính là theme) | `public/word/` | `my-project/word/` | `/word/wp-admin/` |
+
+- Cấu hình ngoài `sites` dùng chung cho mọi site. Cấu hình viết trong site được ưu tiên (kể cả `wp_version`, `use_webp`, `test`, `production`). `project_dir` viết trong một site là đúng thư mục trên server, không nối thêm đường dẫn.
+- Các lệnh chạy cho mọi site. Chỉ chạy một site: `npm run build -- --site=recruit` (tương tự với `clean`, `wp:download`, `verify:output`, `plugins:pull`, `start`). `npm run link` chỉ tạo một link chung.
+- Plugin: đặt thẳng trong `plugins/` thì mọi site dùng chung, đặt trong `plugins/<tên>/` thì chỉ site đó dùng (ví dụ `plugins/recruit/contact-form-7/`). Nếu có ở cả hai nơi thì bản riêng của site được ưu tiên. `dev_plugins/` cũng vậy. `npm run plugins:pull` lấy plugin về `plugins/<tên>/`.
+- Nếu WordPress của `/` nằm ngay thư mục gốc (không có thư mục con), hãy chuyển theme vào thư mục riêng và khai báo, ví dụ `"source": "src/main"`.
+- Theme cha của child theme được `npm run wp:download` tải từ wordpress.org.
+- Nếu trong phần file tĩnh có một theme chưa khai báo trong `sites`, build sẽ dừng để không đưa mã nguồn PHP ra web.
+- GitHub Actions deploy từng site, site cha trước. Khi chạy tay có thể chọn một site ở ô `site`. Mỗi site cần `.repo_lock` riêng tại `<project_dir>/<đường dẫn>/.deploy/`.
+- Chế độ này không dùng được Workbench.
+
 ## 5. Setup File Môi Trường Local (.env)
 File `.env` dùng để thiết lập cấu hình chạy tại máy tính của lập trình viên trong quá trình phát triển (Local).
 
@@ -232,5 +301,9 @@ File `.env` dùng để thiết lập cấu hình chạy tại máy tính của 
 | `PROXY_URL` | URL trang web của máy chủ ảo (Local Server) mà dự án đang chạy. Định nghĩa này dùng để công cụ BrowserSync bọc proxy hỗ trợ live-reload. | **Laragon (Win)**: `my-project.test`<br>**XAMPP**: `localhost/my-project`<br>**MAMP**: `localhost:8888/my-project` |
 | `WEB_ROOT` | Đường dẫn vật lý tuyệt đối kết nối đến thư mục gốc lưu trữ web của Local Server (Thư mục root). Dùng để bổ trợ việc khai thông cho lệnh `npm run link` tạo định tuyến tắt thành công. | **Laragon (Win)**: `C:\laragon\www`<br>**XAMPP (Win)**: `C:\xampp\htdocs`<br>**XAMPP (macOS)**: `/Applications/XAMPP/xamppfiles/htdocs`<br>**XAMPP (Linux)**: `/opt/lampp/htdocs`<br>**MAMP (macOS)**: `/Applications/MAMP/htdocs` |
 
-npm run plugins:pull
-
+## 6. Lấy plugin từ WordPress về source
+Plugin cài hoặc cập nhật trong màn hình quản trị ở máy local chỉ nằm trong `public/` (không commit). Đưa về `plugins/` để commit:
+```bash
+npm run plugins:pull            # Chọn plugin cần lấy
+npm run plugins:pull -- --dry   # Chỉ xem khác biệt, không copy
+```

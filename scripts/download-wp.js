@@ -1,3 +1,4 @@
+import './tools/each-site.js'; // first: with "sites", runs this command for every site
 import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, mkdirSync, createWriteStream, rmSync, renameSync, unlinkSync, readFileSync } from 'fs';
@@ -5,39 +6,32 @@ import { get } from 'https';
 import { createHash } from 'crypto';
 import AdmZip from 'adm-zip';
 import { ensureRootBridgeFiles } from './wp-bridge.js';
+import { currentConfig } from './site-config.js';
 import { loadSiteLayout } from './site-layout.js';
+import { parentTheme } from './verify-output.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 function resolveSourceFolder() {
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-    if (config.source_folder && config.source_folder.trim() !== '') {
-      return config.source_folder.trim();
-    }
-  } catch { /* fallback */ }
-  return 'public';
+  const config = currentConfig();
+  return (config.source_folder && config.source_folder.trim()) || 'public';
 }
 
 const SOURCE_FOLDER_NAME = resolveSourceFolder();
-const FOLDER_WP = loadSiteLayout().folderWp;
+const LAYOUT = loadSiteLayout();
+const FOLDER_WP = LAYOUT.folderWp;
 const PUBLIC_DIR = resolve(ROOT, SOURCE_FOLDER_NAME);
 const WP_DIR = FOLDER_WP ? resolve(PUBLIC_DIR, FOLDER_WP) : PUBLIC_DIR;
 /** Optional "wp_version" in deploy-config.json pins the WordPress release ("latest" or empty = newest). */
 function resolveConfiguredVersion() {
-  try {
-    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-    const raw = config.wp_version === undefined || config.wp_version === null ? '' : String(config.wp_version).trim();
-    if (!raw || raw.toLowerCase() === 'latest') return null;
-    if (!/^\d+\.\d+(\.\d+)?$/.test(raw)) {
-      console.warn(`⚠️ Ignoring wp_version "${raw}" in deploy-config.json (expected a version such as 6.7.1). Using the latest release.`);
-      return null;
-    }
-    return raw;
-  } catch { /* fallback */ }
-  return null;
+  const raw = String(currentConfig().wp_version ?? '').trim();
+  if (!raw || raw.toLowerCase() === 'latest') return null;
+  if (!/^\d+\.\d+(\.\d+)?$/.test(raw)) {
+    console.warn(`⚠️ Ignoring wp_version "${raw}" in deploy-config.json (expected a version such as 6.7.1). Using the latest release.`);
+    return null;
+  }
+  return raw;
 }
 
 const versionArg = process.argv.find(arg => arg.startsWith('--version='));
@@ -47,9 +41,9 @@ const WP_DOWNLOAD_URL = version
     ? `https://ja.wordpress.org/wordpress-${version}-ja.zip`
     : 'https://ja.wordpress.org/latest-ja.zip';
 
-const WP_ZIP_PATH = version 
-    ? resolve(ROOT, `wordpress-${version}-ja.zip`)
-    : resolve(ROOT, 'latest-ja.zip');
+// With "sites", each-site.js gives a temporary folder where the archive stays for the next site.
+const SHARED_ZIP_DIR = process.env.WP_ZIP_DIR;
+const WP_ZIP_PATH = resolve(SHARED_ZIP_DIR || ROOT, version ? `wordpress-${version}-ja.zip` : 'latest-ja.zip');
 
 function ensureDir(dir) {
     if (!existsSync(dir)) {
@@ -70,10 +64,16 @@ function downloadOnce(url, dest) {
         options.path = parsedUrl.pathname + parsedUrl.search;
 
         const file = createWriteStream(dest);
+        const fail = (err) => {
+            file.close();
+            try { unlinkSync(dest); } catch { /* ignore */ }
+            reject(err);
+        };
         get(options, (response) => {
+            response.on('error', fail); // the connection was lost during the download
             if (response.statusCode === 301 || response.statusCode === 302) {
                 file.close();
-                return downloadOnce(response.headers.location, dest).then(resolve).catch(reject);
+                return downloadOnce(new URL(response.headers.location, url).href, dest).then(resolve).catch(reject);
             }
             if (response.statusCode !== 200) {
                 file.close();
@@ -84,11 +84,7 @@ function downloadOnce(url, dest) {
             file.on('finish', () => {
                 file.close(resolve);
             });
-        }).on('error', (err) => {
-            file.close();
-            try { unlinkSync(dest); } catch { /* ignore */ }
-            reject(err);
-        });
+        }).on('error', fail);
     });
 }
 
@@ -98,7 +94,8 @@ async function downloadFile(url, dest, maxRetries = 3) {
             await downloadOnce(url, dest);
             return;
         } catch (err) {
-            const isRetryable = err.message.includes('429') || err.message.includes('503');
+            // Lost connections and busy servers are retried; an answer such as 404 is final.
+            const isRetryable = !/^HTTP \d+$/.test(err.message) || /^HTTP (429|5\d\d)$/.test(err.message);
             if (!isRetryable || attempt === maxRetries) {
                 throw new Error(`Failed to get '${url}' (${err.message}) after ${attempt} attempt(s)`);
             }
@@ -216,9 +213,13 @@ async function main() {
         } else {
             console.log(`[1/3] Downloading latest WordPress (JA) from: ${WP_DOWNLOAD_URL}...`);
         }
-        await downloadFile(WP_DOWNLOAD_URL, WP_ZIP_PATH);
-        await verifyChecksum(WP_DOWNLOAD_URL, WP_ZIP_PATH);
-        console.log(`   ✓ Download complete (${WP_ZIP_PATH})`);
+        if (SHARED_ZIP_DIR && existsSync(WP_ZIP_PATH)) {
+            console.log('   ✓ Using the archive downloaded for the previous site');
+        } else {
+            await downloadFile(WP_DOWNLOAD_URL, WP_ZIP_PATH);
+            await verifyChecksum(WP_DOWNLOAD_URL, WP_ZIP_PATH);
+            console.log(`   ✓ Download complete (${WP_ZIP_PATH})`);
+        }
 
         console.log(`\n[2/3] Extracting zip file...`);
         const zip = new AdmZip(WP_ZIP_PATH);
@@ -254,7 +255,7 @@ async function main() {
         
         // Cleanup temporary files
         rmSync(tempExtractDir, { recursive: true, force: true });
-        rmSync(WP_ZIP_PATH, { force: true });
+        if (!SHARED_ZIP_DIR) rmSync(WP_ZIP_PATH, { force: true });
 
         // Remove default WordPress themes
         const themesDir = join(WP_DIR, 'wp-content', 'themes');
@@ -282,4 +283,27 @@ async function main() {
     }
 }
 
-main();
+/**
+ * A child theme does not work without its parent, and WordPress no longer ships the older
+ * default themes: install the parent from wordpress.org when it is missing.
+ */
+async function installParentTheme() {
+    const parent = parentTheme(resolve(ROOT, LAYOUT.themeSource));
+    const themesDir = join(WP_DIR, 'wp-content', 'themes');
+    if (!parent || existsSync(join(themesDir, parent))) return;
+    const zipPath = resolve(ROOT, '.wp_temp', `${parent}.zip`);
+    try {
+        console.log(`➜ Child theme: downloading its parent "${parent}" from wordpress.org...`);
+        ensureDir(dirname(zipPath));
+        await downloadFile(`https://downloads.wordpress.org/theme/${parent}.zip`, zipPath);
+        new AdmZip(zipPath).extractAllTo(themesDir, true);
+        console.log(`   ✓ Parent theme installed: ${parent}\n`);
+    } catch (err) {
+        console.warn(`⚠️ Could not download the parent theme "${parent}" (${err.message}). Copy it into ${themesDir} yourself.\n`);
+    } finally {
+        rmSync(dirname(zipPath), { recursive: true, force: true });
+    }
+}
+
+await main();
+await installParentTheme();

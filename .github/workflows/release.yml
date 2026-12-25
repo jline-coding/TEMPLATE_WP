@@ -8,6 +8,8 @@
 #    → GitHub Release "theme_name v1.0.0"
 #    → Attach theme_name.zip (theme only, no WP core)
 #    → Attach theme_name_static_v1.0.0.zip (only with "site_mode": "html_wp": the files outside WordPress)
+#    → With "sites" in deploy-config.json: the same files for every site. The names start with the
+#      site name (recruit_theme_name_v1.0.0.zip), except for the main site ("/").
 # ═══════════════════════════════════════════════════════════════
 
 name: Release
@@ -17,10 +19,28 @@ on:
     tags: ['v*']
 
 jobs:
-  release:
+  sites:
+    runs-on: ubuntu-latest
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - name: 📥 Checkout source code
+        uses: actions/checkout@v5
+
+      - name: 🌐 List the sites
+        id: list
+        run: echo "names=$(node scripts/site-config.js names)" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: sites
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    strategy:
+      matrix:
+        site: ${{ fromJSON(needs.sites.outputs.names) }}
+    env:
+      DEPLOY_SITE: ${{ matrix.site }}
     steps:
       - name: 📥 Checkout source code
         uses: actions/checkout@v5
@@ -42,11 +62,12 @@ jobs:
         uses: actions/cache@v5
         with:
           path: public
-          key: wp-public-v2-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
+          key: wp-public-v3-${{ matrix.site }}-${{ hashFiles('scripts/download-wp.js', 'deploy-config.json') }}
 
       - name: 🔨 Build project
         run: |
-          BUILD_CMD=$(jq -r '.build_command // "npm run build"' deploy-config.json)
+          node scripts/site-config.js resolve > "$RUNNER_TEMP/site-config.json"
+          BUILD_CMD=$(jq -r '.build_command // "npm run build"' "$RUNNER_TEMP/site-config.json")
           eval "$BUILD_CMD"
 
       - name: 🛡️ Check the built theme before packaging
@@ -54,8 +75,9 @@ jobs:
 
       - name: 📦 Set variables
         run: |
-          SOURCE_FOLDER=$(jq -r '.source_folder // "public"' deploy-config.json)
-          FOLDER_WP=$(jq -r '(.folder_wp // empty) | if . == null or . == false or . == "" or . == "false" then "" else . end' deploy-config.json | sed -e 's/^[ \t\/]*//' -e 's/[ \t\/]*$//')
+          SITE_CONFIG="$RUNNER_TEMP/site-config.json"
+          SOURCE_FOLDER=$(jq -r '.source_folder // "public"' "$SITE_CONFIG")
+          FOLDER_WP=$(jq -r '(.folder_wp // empty) | if . == null or . == false or . == "" or . == "false" then "" else . end' "$SITE_CONFIG" | sed -e 's/^[ \t\/]*//' -e 's/[ \t\/]*$//')
           if [ -n "$FOLDER_WP" ]; then
             THEME_DIR="${SOURCE_FOLDER}/${FOLDER_WP}/wp-content/themes"
           else
@@ -63,7 +85,7 @@ jobs:
           fi
           
           # Read THEME_NAME from deploy-config.json
-          THEME_NAME=$(jq -r '.theme_name // ""' deploy-config.json)
+          THEME_NAME=$(jq -r '.theme_name // ""' "$SITE_CONFIG")
           if [[ -z "$THEME_NAME" ]]; then
             # Fallback when missing from config
             THEME_NAME=$(ls "$THEME_DIR" | grep -v '^twenty' | grep -v '^\.' | head -1)
@@ -75,6 +97,9 @@ jobs:
           fi
 
           echo "THEME_NAME=$THEME_NAME" >> $GITHUB_ENV
+          # Start of every ZIP name: the theme, after the site name for a site that is not at "/"
+          if [ "$DEPLOY_SITE" = main ]; then echo "ZIP_BASE=$THEME_NAME" >> $GITHUB_ENV
+          else echo "ZIP_BASE=${DEPLOY_SITE}_${THEME_NAME}" >> $GITHUB_ENV; fi
           echo "THEME_DIR=$THEME_DIR" >> $GITHUB_ENV
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
@@ -86,8 +111,8 @@ jobs:
           if [ -n "$PREV_TAG" ]; then
             echo "📌 Found previous release: $PREV_TAG"
             
-            # Find the full ZIP name (exclude files containing diff_data)
-            FULL_ZIP=$(gh release view "$PREV_TAG" --json assets -q '.assets[].name | select(test("diff_data") | not) | select(endswith("_static_'"$PREV_TAG"'.zip") | not) | select(endswith(".zip"))' | head -n 1)
+            # The full ZIP of this theme (not the diff_data or static ZIP, nor another site's theme)
+            FULL_ZIP=$(gh release view "$PREV_TAG" --json assets -q '.assets[].name' | grep -Fx "${ZIP_BASE}_${PREV_TAG}.zip" || true)
             
             if [ -n "$FULL_ZIP" ]; then
               echo "⬇️ Downloading: $FULL_ZIP"
@@ -130,7 +155,7 @@ jobs:
           # Check whether any file actually changed
           CHANGE_COUNT=$(find theme_diff -type f | wc -l)
           if [ "$CHANGE_COUNT" -gt "0" ]; then
-            DIFF_ZIP_NAME="${THEME_NAME}_diff_data_${TAG_NAME}.zip"
+            DIFF_ZIP_NAME="${ZIP_BASE}_diff_data_${TAG_NAME}.zip"
             echo "DIFF_ZIP_NAME=$DIFF_ZIP_NAME" >> $GITHUB_ENV
             
             # Zip the diff directory, wrapped in $THEME_NAME for WP Admin compatibility
@@ -149,7 +174,7 @@ jobs:
 
       - name: 🔐 Create ZIP (full version)
         run: |
-          ZIP_NAME="${THEME_NAME}_${TAG_NAME}.zip"
+          ZIP_NAME="${ZIP_BASE}_${TAG_NAME}.zip"
           echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
           
           # Zip the theme directory cleanly, with $THEME_NAME as the root folder
@@ -167,10 +192,37 @@ jobs:
             echo "ℹ️ No files outside WordPress: no static ZIP."
             exit 0
           fi
-          SOURCE_FOLDER=$(jq -r '.source_folder // "public"' deploy-config.json)
-          STATIC_ZIP="${THEME_NAME}_static_${TAG_NAME}.zip"
+          SOURCE_FOLDER=$(jq -r '.source_folder // "public"' "$RUNNER_TEMP/site-config.json")
+          STATIC_ZIP="${ZIP_BASE}_static_${TAG_NAME}.zip"
           ( cd "$SOURCE_FOLDER" && zip -q "$GITHUB_WORKSPACE/$STATIC_ZIP" -@ < /tmp/_site_files )
           echo "📦 File: $STATIC_ZIP ($(du -h "$STATIC_ZIP" | cut -f1))"
+
+      - name: 📤 Hand the ZIP files to the release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.site }}
+          path: |
+            ${{ env.ZIP_BASE }}_${{ env.TAG_NAME }}.zip
+            ${{ env.ZIP_BASE }}_diff_data_${{ env.TAG_NAME }}.zip
+            ${{ env.ZIP_BASE }}_static_${{ env.TAG_NAME }}.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # One release for all sites, created only when every site was packaged.
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG_NAME: ${{ github.ref_name }}
+    steps:
+      - name: 📥 Get the ZIP files
+        uses: actions/download-artifact@v5
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release_files
 
       - name: 🚀 Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -179,31 +231,27 @@ jobs:
           name: "🚀 Release ${{ env.TAG_NAME }}"
           body: |
             ## 📦 Release `${{ env.TAG_NAME }}`
-            **Theme / テーマ**: `${{ env.THEME_NAME }}`
             **Created / 作成日時**: ${{ github.event.head_commit.timestamp || 'N/A' }}
             **Author / 作成者**: @${{ github.actor }}
 
             ---
             ### 🇬🇧 📥 Download and usage
             1. Download the **`.zip`** file under **Assets**
-               - **`${{ env.THEME_NAME }}_${{ env.TAG_NAME }}.zip`**: The complete theme source code (full version). *Can be installed directly via Upload Theme in WordPress Admin.*
-               - **`${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip`** *(if present)*: Only the files changed or added since the previous release. Use it to overwrite via FTP.
-               - **`${{ env.THEME_NAME }}_static_${{ env.TAG_NAME }}.zip`** *(if present)*: The static pages placed next to WordPress. Upload its contents to the site root. It never contains `index.php` or `.htaccess`.
+               - **`<theme>_${{ env.TAG_NAME }}.zip`**: The complete theme source code (full version). *Can be installed directly via Upload Theme in WordPress Admin.*
+               - **`<theme>_diff_data_${{ env.TAG_NAME }}.zip`** *(if present)*: Only the files changed or added since the previous release. Use it to overwrite via FTP.
+               - **`<theme>_static_${{ env.TAG_NAME }}.zip`** *(if present)*: The static pages placed next to WordPress. Upload its contents to the site root. It never contains `index.php` or `.htaccess`.
             2. Extract and hand over to the client (if needed).
             > ⚠️ **Note:** The ZIP contains only the clean built theme code, without WordPress core or plugins.
 
             ---
             ### 🇯🇵 📥 ダウンロードと使用方法
             1. 下記の **Assets** から **`.zip`** ファイルをダウンロードしてください。
-               - **`${{ env.THEME_NAME }}_${{ env.TAG_NAME }}.zip`**: テーマの全てのクリーンなソースコードが含まれています（フルバージョン）。*WordPress管理画面の「テーマのアップロード」から直接インストール可能です。*
-               - **`${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip`** *(ある場合)*: 前回のリリース以降に修正・追加されたファイルのみが含まれています（差分データ）。FTPでの上書きアップロードに使用します。
-               - **`${{ env.THEME_NAME }}_static_${{ env.TAG_NAME }}.zip`** *(ある場合)*: WordPress の外側に置く静的ページです。中身をサイトのルートにアップロードしてください。`index.php` と `.htaccess` は含まれません。
+               - **`<theme>_${{ env.TAG_NAME }}.zip`**: テーマの全てのクリーンなソースコードが含まれています（フルバージョン）。*WordPress管理画面の「テーマのアップロード」から直接インストール可能です。*
+               - **`<theme>_diff_data_${{ env.TAG_NAME }}.zip`** *(ある場合)*: 前回のリリース以降に修正・追加されたファイルのみが含まれています（差分データ）。FTPでの上書きアップロードに使用します。
+               - **`<theme>_static_${{ env.TAG_NAME }}.zip`** *(ある場合)*: WordPress の外側に置く静的ページです。中身をサイトのルートにアップロードしてください。`index.php` と `.htaccess` は含まれません。
             2. 解凍して、お客様に納品してください（必要な場合）。
             > ⚠️ **注意:** ZIPファイルには、ビルド済みのクリーンなテーマコードのみが含まれており、WordPressコアやプラグインは含まれていません。
-          files: |
-            ${{ env.ZIP_NAME }}
-            ${{ env.THEME_NAME }}_diff_data_${{ env.TAG_NAME }}.zip
-            ${{ env.THEME_NAME }}_static_${{ env.TAG_NAME }}.zip
+          files: release_files/*.zip
           draft: false
           prerelease: false
         env:

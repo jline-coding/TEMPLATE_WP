@@ -17,6 +17,7 @@
  *   - Cross-platform proxy URL support
  */
 
+import './tools/each-site.js'; // first: with "sites", runs this command for every site
 import { resolve, dirname, basename, extname, relative, join, isAbsolute, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import {
@@ -31,7 +32,9 @@ import sharp from 'sharp';
 import dotenv from 'dotenv';
 import { cpus } from 'os';
 import { syncSnippets } from './sync-snippets.js';
-import { ensureRootBridgeFiles } from './wp-bridge.js';
+import { ensureRootBridgeFiles, WP_HTACCESS } from './wp-bridge.js';
+import { currentConfig, readConfig } from './site-config.js';
+import { listPlugins, pluginTarget, unknownPluginFolders } from './site-plugins.js';
 import { loadSiteLayout, siteScssTarget, siteWarnings, syncSiteFiles } from './site-layout.js';
 import { buildWorkbench as buildWorkbenchFull, buildWorkbenchScss as buildWorkbenchScssOnly, cleanWorkbench } from './builders/workbench.js';
 import { createApiMiddleware } from './tools/api-middleware.js';
@@ -39,27 +42,29 @@ import { ensureGitGuards } from './tools/git-guards.js';
 import { installExtension } from './tools/install-extension.js';
 import { WORKBENCH_DIR, USE_WEBP, USE_SCSS, USE_WORKBENCH } from './tools/config.js';
 import { fileInside } from './tools/safety.js';
+import { findFreePort } from './tools/free-port.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
+
+// Settings of the site being built (deploy-config.json; with "sites", the one in DEPLOY_SITE)
+const CONFIG = currentConfig();
+const SITE_PATH = CONFIG.site ? CONFIG.site.path : '';
+// npm start with "sites": one process per site, only the first one serves (tools/each-site.js)
+const IS_DEV_SERVER = process.env.DEV_SERVER !== 'off';
 
 // --- THEME NAMING ---
 // Read theme_name from deploy-config.json. Defaults to "original-theme" when missing.
 function resolveProjectName() {
   const defaultTheme = "original-theme";
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-
-    if (config.theme_name && config.theme_name.trim() !== '') {
-      const name = config.theme_name.trim();
-      const deployEnv = process.env.DEPLOY_ENV;
-      if (deployEnv) {
-        console.log(`[Config] CI mode (${deployEnv}) → theme_name: ${name}`);
-      }
-      return name;
+  if (CONFIG.theme_name && CONFIG.theme_name.trim() !== '') {
+    const name = CONFIG.theme_name.trim();
+    const deployEnv = process.env.DEPLOY_ENV;
+    if (deployEnv) {
+      console.log(`[Config] CI mode (${deployEnv}) → theme_name: ${name}`);
     }
-  } catch { /* fallback */ }
+    return name;
+  }
 
   return defaultTheme;
 }
@@ -70,7 +75,7 @@ if (!USE_SCSS) console.log('[Config] use_scss: false → plain CSS from src/asse
 
 // "site_mode": theme in src/, or in src/<folder_wp>_theme/ with the rest of the site around it (site-layout.js).
 const LAYOUT = loadSiteLayout();
-if (LAYOUT.site) console.log(`[Config] site_mode: html_wp → theme from ${LAYOUT.themeSource}/, other files in src/ go next to WordPress`);
+if (LAYOUT.site) console.log(`[Config] site_mode: html_wp → theme from ${LAYOUT.themeSource}/, other files in ${LAYOUT.source || 'src'}/ go next to WordPress`);
 
 // The Workbench is built from the SCSS of a theme in src/: with "use_scss": false or
 // "site_mode": "html_wp" it is skipped (and any old output removed).
@@ -90,21 +95,10 @@ async function buildWorkbenchScss() {
 }
 
 // --- PATHS ---
-const SRC_ROOT = resolve(ROOT, 'src');
+const SRC_ROOT = resolve(ROOT, LAYOUT.source || 'src');
 const SRC_THEME = resolve(ROOT, LAYOUT.themeSource);
 
-function resolveSourceFolder() {
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-    if (config.source_folder && config.source_folder.trim() !== '') {
-      return config.source_folder.trim();
-    }
-  } catch { /* fallback */ }
-  return 'public';
-}
-
-const SOURCE_FOLDER_NAME = resolveSourceFolder();
+const SOURCE_FOLDER_NAME = (CONFIG.source_folder && CONFIG.source_folder.trim()) || 'public';
 const FOLDER_WP = LAYOUT.folderWp;
 if (FOLDER_WP) console.log(`[Config] WP Folder: ${FOLDER_WP}`);
 const OUT_PUBLIC = resolve(ROOT, SOURCE_FOLDER_NAME);
@@ -112,7 +106,6 @@ const OUT_WP = FOLDER_WP ? resolve(OUT_PUBLIC, FOLDER_WP) : OUT_PUBLIC;
 const OUT_THEME = resolve(OUT_WP, 'wp-content', 'themes', THEME_NAME);
 const OUT_ASSETS = resolve(OUT_THEME, 'assets');
 let siteScssEntries = []; // SCSS entries outside the theme (html_wp), set by buildSiteFiles
-const PLUGINS_SRC = resolve(ROOT, 'plugins');
 const DEV_PLUGINS_SRC = resolve(ROOT, 'dev_plugins');
 const PLUGINS_DEST = resolve(OUT_WP, 'wp-content', 'plugins');
 
@@ -126,17 +119,14 @@ const isWatch = process.argv.includes('--watch');
 dotenv.config({ path: resolve(ROOT, '.env') });
 
 // --- PROJECT DIR FOR LOCAL DOMAIN ---
+// With "sites" all sites share one local domain, so the shared project_dir is used.
 function resolveProjectDir() {
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-    const env = process.env.DEPLOY_ENV;
-    if (env && config[env] && config[env].project_dir) return config[env].project_dir;
-    if (config.test && config.test.project_dir) return config.test.project_dir;
-    if (config.production && config.production.project_dir) return config.production.project_dir;
-    if (config.project_dir) return config.project_dir;
-  } catch { /* fallback */ }
-  return basename(ROOT);
+  const config = readConfig();
+  const env = process.env.DEPLOY_ENV;
+  if (env && config[env] && config[env].project_dir) return config[env].project_dir;
+  if (config.test && config.test.project_dir) return config.test.project_dir;
+  if (config.production && config.production.project_dir) return config.production.project_dir;
+  return config.project_dir || basename(ROOT);
 }
 const PROJECT_DIR = resolveProjectDir();
 
@@ -410,42 +400,46 @@ function cleanStaleCopiedFiles() {
 
 // ─────────────────────────────────────────────
 // 2. Plugin Copy (plugins/ → public/wp-content/plugins/)
-//    Manages only plugins present in the plugins/ source directory.
+//    Manages only the plugins of this site (site-plugins.js).
 //    Other plugins already in the output are left untouched.
 // ─────────────────────────────────────────────
-function buildCopyPlugins(changedFile) {
-  if (!existsSync(PLUGINS_SRC)) return;
-  ensureDir(PLUGINS_DEST);
+/** Every file of the plugins in "plugins" or "dev_plugins". rel = its path in wp-content/plugins/. */
+function pluginFiles(folder) {
+  return listPlugins(CONFIG, folder).flatMap(({ name, source }) => {
+    const root = resolve(ROOT, source);
+    if (!statSync(root).isDirectory()) return [{ file: root, rel: name }];
+    return walkSync(root).map((file) => ({ file, rel: `${name}/${norm(relative(root, file))}` }));
+  });
+}
 
-  if (changedFile) {
-    // Single file update (watch mode)
-    const rel = relative(PLUGINS_SRC, changedFile);
-    const dest = resolve(PLUGINS_DEST, rel);
-    ensureDir(dirname(dest));
-    copyFileSync(changedFile, dest);
-    console.log(`[plugins] ${norm(rel)}`);
-    return;
-  }
+/** With "sites" a plugin can move between plugins/ and plugins/<site>/, so dates alone say nothing. */
+function pluginFileChanged(src, dest) {
+  if (isNewer(src, dest)) return true;
+  if (!CONFIG.site) return false;
+  return statSync(src).size !== statSync(dest).size || !readFileSync(src).equals(readFileSync(dest));
+}
 
-  // Full build: copy all plugin files (incremental — only newer)
-  const files = walkSync(PLUGINS_SRC);
+function copyPluginFiles(files) {
   let count = 0;
-  for (const file of files) {
-    const rel = relative(PLUGINS_SRC, file);
+  for (const { file, rel } of files) {
     const dest = resolve(PLUGINS_DEST, rel);
-    if (isNewer(file, dest)) {
-      ensureDir(dirname(dest));
-      copyFileSync(file, dest);
-      count++;
-    }
+    if (!pluginFileChanged(file, dest)) continue;
+    ensureDir(dirname(dest));
+    copyFileSync(file, dest);
+    count++;
   }
-  if (count > 0) {
-    console.log(`[plugins] ✓ Copied ${count} plugin file(s)`);
-  } else {
-    console.log(`[plugins] ✓ All plugins up to date`);
-  }
+  return count;
+}
 
-  // Clean stale plugin files (only within the plugins we manage)
+function buildCopyPlugins() {
+  for (const folder of ['plugins', 'dev_plugins'].flatMap((name) => unknownPluginFolders(CONFIG, name))) {
+    console.log(`[plugins] ⚠️ ${folder}/ is not used: it is not a plugin, and deploy-config.json has no site with that name`);
+  }
+  if (!existsSync(resolve(ROOT, 'plugins'))) return;
+  ensureDir(PLUGINS_DEST);
+  const files = pluginFiles('plugins');
+  const count = copyPluginFiles(files);
+  console.log(count > 0 ? `[plugins] ✓ Copied ${count} plugin file(s)` : '[plugins] ✓ All plugins up to date');
   cleanStalePlugins(files);
 }
 
@@ -454,27 +448,16 @@ function buildCopyPlugins(changedFile) {
  * we manage (present in the plugins/ source).
  * Never delete plugins installed separately by WP or the user.
  */
-function cleanStalePlugins(srcFiles) {
-  if (!existsSync(PLUGINS_DEST) || !existsSync(PLUGINS_SRC)) return;
-
-  const allSrcFiles = srcFiles || walkSync(PLUGINS_SRC);
-  const srcRelFiles = new Set(
-    allSrcFiles.map(f => norm(relative(PLUGINS_SRC, f)))
-  );
-
-  // Manage only top-level entries present in the plugins/ source
-  const managedEntries = new Set(
-    readdirSync(PLUGINS_SRC).map(e => e)
-  );
-
-  const destFiles = walkSync(PLUGINS_DEST);
-  for (const f of destFiles) {
-    const rel = norm(relative(PLUGINS_DEST, f));
-    const topEntry = rel.split('/')[0];
-    // Delete only files of managed plugins that are no longer in the source
-    if (managedEntries.has(topEntry) && !srcRelFiles.has(rel)) {
+function cleanStalePlugins(files) {
+  const current = new Set(files.map(({ rel }) => rel));
+  for (const { name } of listPlugins(CONFIG, 'plugins')) {
+    const root = resolve(PLUGINS_DEST, name);
+    if (!existsSync(root) || !statSync(root).isDirectory()) continue;
+    for (const file of walkSync(root)) {
+      const rel = norm(relative(PLUGINS_DEST, file));
+      if (current.has(rel)) continue;
       try {
-        unlinkSync(f);
+        unlinkSync(file);
         console.log(`[plugins:clean] removed stale: ${rel}`);
       } catch { /* ignore */ }
     }
@@ -487,32 +470,12 @@ function cleanStalePlugins(srcFiles) {
 //     Custom-built plugins, watched live in dev mode.
 // ─────────────────────────────────────────────
 function buildCopyDevPlugins() {
-  if (!existsSync(DEV_PLUGINS_SRC)) return;
-  ensureDir(PLUGINS_DEST);
-
-  const files = walkSync(DEV_PLUGINS_SRC);
+  const files = pluginFiles('dev_plugins');
   if (files.length === 0) return;
-
-  let count = 0;
-  for (const file of files) {
-    const rel = relative(DEV_PLUGINS_SRC, file);
-    const dest = resolve(PLUGINS_DEST, rel);
-    if (isNewer(file, dest)) {
-      ensureDir(dirname(dest));
-      copyFileSync(file, dest);
-      count++;
-    }
-  }
-
-  const entries = readdirSync(DEV_PLUGINS_SRC).filter(
-    e => statSync(resolve(DEV_PLUGINS_SRC, e)).isDirectory() || e.endsWith('.php')
-  );
-
-  if (count > 0) {
-    console.log(`[dev_plugins] ✓ Copied ${count} file(s) from: ${entries.join(', ')}`);
-  } else {
-    console.log(`[dev_plugins] ✓ Up to date (${entries.join(', ')})`);
-  }
+  ensureDir(PLUGINS_DEST);
+  const count = copyPluginFiles(files);
+  const names = listPlugins(CONFIG, 'dev_plugins').map(({ name }) => name).join(', ');
+  console.log(count > 0 ? `[dev_plugins] ✓ Copied ${count} file(s) from: ${names}` : `[dev_plugins] ✓ Up to date (${names})`);
 }
 
 // ─────────────────────────────────────────────
@@ -819,12 +782,15 @@ async function fullBuild(options = {}) {
 
   const start = Date.now();
 
-  ensureGitGuards();
+  if (IS_DEV_SERVER) ensureGitGuards();
   ensureDir(OUT_THEME);
 
   // Ensure root bridge index.php and .htaccess exist if folder_wp is used
   if (FOLDER_WP) {
     ensureRootBridgeFiles(OUT_PUBLIC, FOLDER_WP, { quiet: true });
+  } else if (SITE_PATH && !existsSync(resolve(OUT_PUBLIC, '.htaccess'))) {
+    // Without its own rules, the site at "/" would answer the URLs of this one
+    writeFileSync(resolve(OUT_PUBLIC, '.htaccess'), WP_HTACCESS, 'utf8');
   }
 
   // Files outside the theme, next to WordPress (only with "site_mode": "html_wp")
@@ -880,7 +846,7 @@ async function fullBuild(options = {}) {
 
   // 7. Sync VS Code snippets from components safely
   try {
-    syncSnippets({ quiet: true });
+    if (IS_DEV_SERVER) syncSnippets({ quiet: true });
   } catch { /* ignore */ }
 
   const elapsed = Date.now() - start;
@@ -952,45 +918,30 @@ function createWorkbenchStaticMiddleware() {
 // ─────────────────────────────────────────────
 async function startWatch() {
   const { watch: chokidarWatch } = await import('chokidar');
-  const browserSync = (await import('browser-sync')).default.create();
-  const net = await import('net');
-
-  // Check whether the port is in use (wildcard/IPv6 and 127.0.0.1)
-  function canBindPort(listenOpts) {
-    return new Promise((resolve) => {
-      const server = net.createServer();
-      server.once('error', () => resolve(false));
-      server.once('listening', () => { server.close(() => resolve(true)); });
-      server.listen(listenOpts);
-    });
+  let port = Number(process.env.DEV_PORT) || await findFreePort(6868);
+  if (process.env.DEV_SERVER) {
+    process.on('disconnect', () => process.exit()); // the other sites were stopped
+    process.on('message', (message) => { port = message.devPort; }); // see `ready` below
   }
 
-  async function isPortInUse(port) {
-    if (!(await canBindPort({ port, exclusive: true }))) return true;
-    if (!(await canBindPort({ port, host: '127.0.0.1', exclusive: true }))) return true;
-    return false;
-  }
-
-  // Find a free port starting from DEFAULT_PORT
-  const DEFAULT_PORT = 6868;
-  let port = DEFAULT_PORT;
-  for (let i = 0; i < 20; i++) {
-    if (!(await isPortInUse(port))) break;
-    console.log(`⚠️ Port ${port} is in use, trying port ${port + 1}...`);
-    port++;
-  }
+  // Not the dev server: ask the one of the first site to reload the browser.
+  const browserSync = IS_DEV_SERVER ? (await import('browser-sync')).default.create() : {
+    reload: (files) => {
+      fetch(`http://localhost:${port}/__browser_sync__?method=reload${files ? `&args=${encodeURIComponent(files)}` : ''}`).catch(() => {});
+    },
+  };
 
   await fullBuild({ port });
-  installExtension({ quiet: true });
+  if (IS_DEV_SERVER) installExtension({ quiet: true });
 
-  const baseTarget = PROXY_TARGET.replace(/\/+$/, '');
+  const baseTarget = PROXY_TARGET.replace(/\/+$/, '') + (SITE_PATH ? `/${SITE_PATH}` : '');
   const siteUrl = `${baseTarget}/`;
   const adminUrl = FOLDER_WP ? `${baseTarget}/${FOLDER_WP}/wp-admin/` : `${baseTarget}/wp-admin/`;
   const workbenchUrl = `http://localhost:${port}/__workbench/`;
 
   console.log('\n╔══════════════════════════════════════════════╗');
   console.log(`║ BrowserSync → ${siteUrl}`.padEnd(47) + '║');
-  console.log(`║ Local       → http://localhost:${port}/`.padEnd(47) + '║');
+  console.log(`║ Local       → http://localhost:${port}/${SITE_PATH ? `${SITE_PATH}/` : ''}`.padEnd(47) + '║');
   if (USE_WORKBENCH) console.log(`║ Workbench   → ${workbenchUrl}`.padEnd(47) + '║');
   if (FOLDER_WP) {
     console.log(`║ WP Admin    → ${adminUrl}`.padEnd(47) + '║');
@@ -1020,11 +971,20 @@ async function startWatch() {
   // Serve on this machine only; pass --external (or --lan) to share on the network.
   const isExternalAllowed = process.argv.includes('--external') || process.argv.includes('--lan');
 
-  browserSync.init({
+  if (IS_DEV_SERVER) browserSync.init({
     ...(isExternalAllowed ? {} : { listen: 'localhost' }),
     proxy: PROXY_TARGET,
-    startPath: '/',
+    startPath: SITE_PATH ? `/${SITE_PATH}/` : '/',
     port,
+    callbacks: {
+      // BrowserSync takes the next port when another program took this one during the build.
+      ready: (err, bs) => {
+        const actual = bs.options.get('port');
+        if (actual !== port) console.log(`⚠️ Port ${port} was taken meanwhile, now using http://localhost:${actual}/`);
+        port = actual;
+        if (process.env.DEV_SERVER) process.send({ devPort: port });
+      },
+    },
     open: shouldOpenBrowser(),
     notify: false,
     ui: false,
@@ -1166,48 +1126,41 @@ async function startWatch() {
   // ── Dev Plugins (dev_plugins/): watch live ──
   // Custom plugins have few files → safe to watch.
   if (existsSync(DEV_PLUGINS_SRC)) {
-    const devPluginWatcher = chokidarWatch('dev_plugins/**', {
+    const devPluginWatcher = chokidarWatch(`${norm(relative(ROOT, DEV_PLUGINS_SRC))}/**`, {
       cwd: ROOT,
       ignoreInitial: true,
       awaitWriteFinish: { stabilityThreshold: 200, pollInterval: 50 },
     });
 
-    devPluginWatcher.on('change', debouncePerFile(async (filepath) => {
-      const absPath = getAbs(filepath);
-      const rel = relative(DEV_PLUGINS_SRC, absPath);
+    /** Path in wp-content/plugins/, or null for a plugin of another site. */
+    const pluginRel = (filepath) => pluginTarget(CONFIG, 'dev_plugins', norm(relative(DEV_PLUGINS_SRC, getAbs(filepath))));
+    const copyDevPlugin = (mark) => debouncePerFile(async (filepath) => {
+      const rel = pluginRel(filepath);
+      if (!rel) return;
       const dest = resolve(PLUGINS_DEST, rel);
       ensureDir(dirname(dest));
-      copyFileSync(absPath, dest);
-      console.log(`[dev_plugins] ${norm(rel)}`);
+      copyFileSync(getAbs(filepath), dest);
+      console.log(`[dev_plugins] ${mark}${rel}`);
       browserSync.reload();
-    }));
-
-    devPluginWatcher.on('add', debouncePerFile(async (filepath) => {
-      const absPath = getAbs(filepath);
-      const rel = relative(DEV_PLUGINS_SRC, absPath);
-      const dest = resolve(PLUGINS_DEST, rel);
-      ensureDir(dirname(dest));
-      copyFileSync(absPath, dest);
-      console.log(`[dev_plugins] + ${norm(rel)}`);
-      browserSync.reload();
-    }));
+    });
+    devPluginWatcher.on('change', copyDevPlugin(''));
+    devPluginWatcher.on('add', copyDevPlugin('+ '));
 
     devPluginWatcher.on('unlink', debouncePerFile((filepath) => {
-      const absPath = getAbs(filepath);
-      const rel = relative(DEV_PLUGINS_SRC, absPath);
-      const dest = resolve(PLUGINS_DEST, rel);
+      const rel = pluginRel(filepath);
+      if (!rel) return;
       // Delete only if the source was really removed
       setTimeout(() => {
-        if (!existsSync(absPath)) {
-          try { unlinkSync(dest); } catch { /* ignore */ }
-          console.log(`[dev_plugins] - ${norm(rel)}`);
+        if (!existsSync(getAbs(filepath))) {
+          try { unlinkSync(resolve(PLUGINS_DEST, rel)); } catch { /* ignore */ }
+          console.log(`[dev_plugins] - ${rel}`);
           removeEmptyDirs(PLUGINS_DEST);
           browserSync.reload();
         }
       }, 300);
     }));
 
-    const devEntries = readdirSync(DEV_PLUGINS_SRC);
+    const devEntries = listPlugins(CONFIG, 'dev_plugins').map(({ name }) => name);
     console.log(`[watch] Watching dev_plugins/ (${devEntries.length} plugin: ${devEntries.join(', ')})`);
   }
 
@@ -1228,8 +1181,10 @@ async function startWatch() {
       const onlyStyles = paths.every((p) => isScss(p) || extname(p) === '.css');
       browserSync.reload(onlyStyles ? '*.css' : undefined);
     };
+    const otherSites = (LAYOUT.exclude || []).map((rel) => norm(resolve(SRC_ROOT, rel)));
+    const inOtherSite = (p) => otherSites.some((dir) => `${norm(resolve(p))}/`.startsWith(`${dir}/`));
     chokidarWatch(SRC_ROOT, {
-      ignored: (p) => norm(resolve(p)) === norm(SRC_THEME) || inTheme(p),
+      ignored: (p) => norm(resolve(p)) === norm(SRC_THEME) || inTheme(p) || inOtherSite(p),
       ignoreInitial: true,
       awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 50 },
     }).on('all', (event, p) => {
@@ -1238,11 +1193,11 @@ async function startWatch() {
       clearTimeout(timer);
       timer = setTimeout(() => update().catch((err) => console.error('[site] Error:', err.message)), 100);
     });
-    console.log(`[watch] Watching src/ outside ${basename(SRC_THEME)}/ (site files)`);
+    console.log(`[watch] Watching ${LAYOUT.source || 'src'}/ outside ${basename(SRC_THEME)}/ (site files)`);
   }
 
   // ── Workbench (workbench/): watch live ──
-  if (existsSync(WORKBENCH_DIR)) {
+  if (existsSync(WORKBENCH_DIR) && IS_DEV_SERVER) {
     const wbWatcher = chokidarWatch(WORKBENCH_DIR, {
       ignoreInitial: true,
       ignored: ['**/.backup/**', '**/.git/**'],

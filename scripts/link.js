@@ -3,6 +3,9 @@
  *
  * Cross-platform: Windows (Laragon/XAMPP), macOS (MAMP/Valet), Linux (Apache)
  *
+ * With "sites" in deploy-config.json there is still one link: public/ holds every site,
+ * at the same paths as on the server.
+ *
  * How it works:
  *   Windows: mklink /D  D:\laragon\www\[project_name]  →  [project_root]\public
  *   macOS/Linux: ln -s  [project_root]/public  /var/www/html/[project_name]
@@ -10,42 +13,45 @@
 
 import { resolve, dirname, basename } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync, unlinkSync, symlinkSync } from 'fs';
+import { existsSync, lstatSync, realpathSync, writeFileSync, unlinkSync, symlinkSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { platform } from 'os';
 import dotenv from 'dotenv';
 import { ensureRootBridgeFiles } from './wp-bridge.js';
-import { loadSiteLayout } from './site-layout.js';
+import { listSites, readConfig, selectSite } from './site-config.js';
+import { resolveSiteLayout } from './site-layout.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
-function resolveSourceFolder() {
-  try {
-    const configPath = resolve(ROOT, 'deploy-config.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf8'));
-    if (config.source_folder && config.source_folder.trim() !== '') {
-      return config.source_folder.trim();
-    }
-  } catch { /* fallback */ }
-  return 'public';
+let CONFIG;
+let WORDPRESS; // every WordPress in public/: { folder: 'recruit', folderWp: 'wp' }
+try {
+  CONFIG = readConfig();
+  const sites = listSites(CONFIG);
+  WORDPRESS = (sites.length ? sites : [{ name: '', path: '' }]).map(({ name, path }) => (
+    { folder: path, folderWp: resolveSiteLayout(selectSite(CONFIG, name)).folderWp }));
+} catch (err) {
+  console.error(`❌ ${err.message}`);
+  process.exit(1);
 }
-
-const SOURCE_FOLDER_NAME = resolveSourceFolder();
-const FOLDER_WP = loadSiteLayout().folderWp;
+const SOURCE_FOLDER_NAME = (CONFIG.source_folder && CONFIG.source_folder.trim()) || 'public';
 const PUBLIC_DIR = resolve(ROOT, SOURCE_FOLDER_NAME);
-const WP_DIR = FOLDER_WP ? resolve(PUBLIC_DIR, FOLDER_WP) : PUBLIC_DIR;
+const wpPath = ({ folder, folderWp }) => [folder, folderWp].filter(Boolean).join('/');
+/** The WP Admin URL of every WordPress that is not at the root of the domain. */
+function printAdminUrls() {
+  for (const wp of WORDPRESS) {
+    if (wpPath(wp)) console.log(`  WP Admin     : ${PROJECT_DOMAIN}/${wpPath(wp)}/wp-admin/`);
+  }
+}
 
 // Read project_dir from deploy-config.json to set local web root
 function resolveProjectDir() {
-  try {
-    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-    const env = process.env.DEPLOY_ENV;
-    if (env && config[env] && config[env].project_dir) return config[env].project_dir;
-    if (config.test && config.test.project_dir) return config.test.project_dir;
-    if (config.production && config.production.project_dir) return config.production.project_dir;
-    if (config.project_dir) return config.project_dir;
-  } catch { /* fallback */ }
-  return basename(ROOT);
+  const config = CONFIG;
+  const env = process.env.DEPLOY_ENV;
+  if (env && config[env] && config[env].project_dir) return config[env].project_dir;
+  if (config.test && config.test.project_dir) return config.test.project_dir;
+  if (config.production && config.production.project_dir) return config.production.project_dir;
+  return config.project_dir || basename(ROOT);
 }
 const PROJECT_DIR = resolveProjectDir();
 if (typeof PROJECT_DIR !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(PROJECT_DIR)) {
@@ -140,9 +146,7 @@ ln -s "$1" "$2"`;
 
     console.log(`\n✓ Symlink created!`);
     console.log(`  Site Domain  : ${PROJECT_DOMAIN}/`);
-    if (FOLDER_WP) {
-      console.log(`  WP Admin     : ${PROJECT_DOMAIN}/${FOLDER_WP}/wp-admin/`);
-    }
+    printAdminUrls();
     console.log('');
   } catch {
     console.error('\n❌ Could not elevate permissions. Run manually:\n');
@@ -163,27 +167,26 @@ console.log('╚═════════════════════�
 console.log(`  OS           : ${platform()}`);
 console.log(`  WEB_ROOT     : ${SERVER_WWW}`);
 console.log(`  Project Name : ${PROJECT_DIR}`);
-if (FOLDER_WP) {
-  console.log(`  WP Folder    : ${FOLDER_WP} (${PROJECT_DIR}/${FOLDER_WP})`);
+for (const wp of WORDPRESS) {
+  if (wpPath(wp)) console.log(`  WP Folder    : ${wpPath(wp)} (${PROJECT_DIR}/${wpPath(wp)})`);
 }
 console.log(`  Source       : ${PUBLIC_DIR}`);
 console.log(`  Link         : ${LINK_PATH}`);
 console.log(`  Site Domain  : ${PROJECT_DOMAIN}/`);
-if (FOLDER_WP) {
-  console.log(`  WP Admin     : ${PROJECT_DOMAIN}/${FOLDER_WP}/wp-admin/`);
-}
+printAdminUrls();
 console.log('');
 
 // Check if WordPress exists
-if (!existsSync(WP_DIR)) {
-  const displayWpFolder = FOLDER_WP ? `${SOURCE_FOLDER_NAME}/${FOLDER_WP}` : `${SOURCE_FOLDER_NAME}`;
+for (const wp of WORDPRESS) {
+  if (existsSync(resolve(PUBLIC_DIR, wpPath(wp)))) continue;
+  const displayWpFolder = [SOURCE_FOLDER_NAME, wpPath(wp)].filter(Boolean).join('/');
   console.log(`⚠ Directory ${displayWpFolder}/ does not exist. Run "npm run wp:download" first.\n`);
   process.exit(1);
 }
 
 // Ensure bridge files if folder_wp is configured
-if (FOLDER_WP) {
-  ensureRootBridgeFiles(PUBLIC_DIR, FOLDER_WP, { quiet: true });
+for (const { folder, folderWp } of WORDPRESS) {
+  if (folderWp) ensureRootBridgeFiles(resolve(PUBLIC_DIR, folder), folderWp, { quiet: true });
 }
 
 // Check server directory

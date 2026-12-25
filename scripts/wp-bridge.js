@@ -1,6 +1,19 @@
 import { join } from 'path';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 
+/** WordPress default permalink rules. Relative, so they work in any folder. */
+export const WP_HTACCESS = `# BEGIN WordPress
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+RewriteRule ^index\\.php$ - [L]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule . index.php [L]
+</IfModule>
+# END WordPress
+`;
+
 /**
  * Ensure root bridge files (index.php and .htaccess) exist when WordPress
  * is located in a subfolder (folder_wp).
@@ -66,17 +79,7 @@ ${expectedRequire}
 
   // 2. Root .htaccess (WordPress default permalinks)
   const rootHtaccess = join(publicDir, '.htaccess');
-  const rootHtaccessContent = `# BEGIN WordPress
-<IfModule mod_rewrite.c>
-RewriteEngine On
-RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
-RewriteRule ^index\\.php$ - [L]
-RewriteCond %{REQUEST_FILENAME} !-f
-RewriteCond %{REQUEST_FILENAME} !-d
-RewriteRule . index.php [L]
-</IfModule>
-# END WordPress
-`;
+  const rootHtaccessContent = WP_HTACCESS;
 
   if (!existsSync(rootHtaccess)) {
     writeFileSync(rootHtaccess, rootHtaccessContent, 'utf8');

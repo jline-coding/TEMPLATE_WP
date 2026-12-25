@@ -214,7 +214,7 @@ test('watch updates assets/plugins and recovers after SCSS and image errors', { 
   fs.writeFileSync(preload, `import bs from 'browser-sync';
 const create=bs.create.bind(bs);
 bs.create=(...args)=>{const instance=create(...args);const init=instance.init.bind(instance);
-instance.init=(opts)=>init({...opts,open:false,online:false,listen:'127.0.0.1'},()=>console.log('TEST_READY='+opts.port));return instance;};`);
+instance.init=(opts)=>init({...opts,open:false,online:false,listen:'127.0.0.1'},(err,b)=>console.log('TEST_READY='+b.options.get('port')));return instance;};`);
   const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(f.dir, 'scripts/build.js'), '--watch', '--proxy=http://127.0.0.1:' + server.address().port], {
     cwd: f.dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, DEPLOY_ENV: '' },
   });

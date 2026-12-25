@@ -21,20 +21,26 @@ if [ ! -f "deploy-config.json" ]; then
     exit 1
 fi
 
-PROJECT_DIR=$(jq -r ".${ENVIRONMENT}.project_dir // .project_dir // empty" deploy-config.json)
-SOURCE_FOLDER=$(jq -r 'if .source_folder and .source_folder != "" then .source_folder else "public" end' deploy-config.json)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Settings of the site being deployed. With "sites" in deploy-config.json, DEPLOY_SITE names it and
+# project_dir / source_folder already include its path ("my-project/recruit", "public/recruit").
+SITE_CONFIG=/tmp/_site_config.json
+node "$SCRIPT_DIR/../../scripts/site-config.js" resolve > "$SITE_CONFIG"
+[ -n "${DEPLOY_SITE:-}" ] && echo "🌐 Site: $DEPLOY_SITE"
+
+PROJECT_DIR=$(jq -r ".${ENVIRONMENT}.project_dir // .project_dir // empty" "$SITE_CONFIG")
+SOURCE_FOLDER=$(jq -r 'if .source_folder and .source_folder != "" then .source_folder else "public" end' "$SITE_CONFIG")
 FOLDER_WP=$(jq -r '
   (."'"${ENVIRONMENT}"'".folder_wp // .folder_wp // empty) |
   if . == null or . == false or . == "" or . == "false" then "" else . end
-' deploy-config.json | sed -e 's/^[ \t\/]*//' -e 's/[ \t\/]*$//')
-BASIC_AUTH_USER=$(jq -r ".${ENVIRONMENT}.basic_auth.username // empty" deploy-config.json)
-BASIC_AUTH_PASS=$(jq -r ".${ENVIRONMENT}.basic_auth.password // empty" deploy-config.json)
+' "$SITE_CONFIG" | sed -e 's/^[ \t\/]*//' -e 's/[ \t\/]*$//')
+BASIC_AUTH_USER=$(jq -r ".${ENVIRONMENT}.basic_auth.username // empty" "$SITE_CONFIG")
+BASIC_AUTH_PASS=$(jq -r ".${ENVIRONMENT}.basic_auth.password // empty" "$SITE_CONFIG")
 # Optional: "standard" (default) or "suexec" Mailform Pro permissions.
-MFP_MODE=$(jq -r ".${ENVIRONMENT}.mailformpro_permissions // .mailformpro_permissions // \"standard\"" deploy-config.json)
+MFP_MODE=$(jq -r ".${ENVIRONMENT}.mailformpro_permissions // .mailformpro_permissions // \"standard\"" "$SITE_CONFIG")
 # DEPLOY_DRY_RUN=true lists what would change on the server without writing anything.
 DRY_RUN=false
 [ "${DEPLOY_DRY_RUN:-false}" = "true" ] && DRY_RUN=true
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MFP_TOOL="$SCRIPT_DIR/mailformpro.cjs"
 HTACCESS_TOOL="$SCRIPT_DIR/htaccess-merge.cjs"
 
@@ -43,7 +49,7 @@ if [ -z "$PROJECT_DIR" ]; then
     exit 1
 fi
 
-if [[ "$PROJECT_DIR" =~ [^a-zA-Z0-9_-] ]]; then
+if [[ ! "$PROJECT_DIR" =~ ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$ ]]; then
     echo "❌ ERROR: invalid project_dir name"
     exit 1
 fi
@@ -64,7 +70,7 @@ fi
 LAYOUT_TOOL="$SCRIPT_DIR/../../scripts/site-layout.js"
 SITE_MODE=$(DEPLOY_ENV="$ENVIRONMENT" node "$LAYOUT_TOOL" mode)
 
-THEME_NAME=$(jq -r 'if .theme_name and .theme_name != "" then .theme_name else "original-theme" end' deploy-config.json)
+THEME_NAME=$(jq -r 'if .theme_name and .theme_name != "" then .theme_name else "original-theme" end' "$SITE_CONFIG")
 echo "🎨 Local theme: $THEME_NAME (deployed to: $PROJECT_DIR)"
 
 # The theme must have been built for this project.
@@ -296,12 +302,19 @@ else
     LOCAL_PLUGINS="$SOURCE_WP_DIR/wp-content/plugins/"
     REMOTE_PLUGINS="$TARGET_WP_DIR/wp-content/plugins/"
 
-    if [ -d "$LOCAL_PLUGINS" ] && [ "$(ls -A "$LOCAL_PLUGINS" 2>/dev/null)" ]; then
+    # Only the plugins in plugins/ and dev_plugins/. The build folder also holds the ones shipped with
+    # WordPress (Akismet), which must not replace a newer version on the server.
+    node "$SCRIPT_DIR/../../scripts/site-plugins.js" > /tmp/_plugins
+    mapfile -t MANAGED_PLUGINS < /tmp/_plugins
+    rm -f /tmp/_plugins
+    if [ "${#MANAGED_PLUGINS[@]}" -gt 0 ]; then
         [ "$DRY_RUN" = true ] || $SSH_CMD "mkdir -p \"$REMOTE_PLUGINS\""
-        echo "⬆️ Rsync plugins → server (plugins that exist only on the server are kept)..."
-        for plugin in "$LOCAL_PLUGINS"*; do
-            name=$(basename "$plugin")
-            if [ -d "$plugin" ]; then
+        echo "⬆️ Rsync ${#MANAGED_PLUGINS[@]} plugin(s) → server (plugins that exist only on the server are kept)..."
+        for name in "${MANAGED_PLUGINS[@]}"; do
+            plugin="$LOCAL_PLUGINS$name"
+            if [ ! -e "$plugin" ]; then
+                echo "   ⚠️ $name was not built: skipped"
+            elif [ -d "$plugin" ]; then
                 rsync -avz --delete "${RSYNC_DRY[@]}" "${RSYNC_PLUGIN_PROTECT[@]}" -e "$RSYNC_SSH" "$plugin/" "$SSH_USER@$SSH_HOST:$REMOTE_PLUGINS$name/"
             else
                 rsync -avz "${RSYNC_DRY[@]}" -e "$RSYNC_SSH" "$plugin" "$SSH_USER@$SSH_HOST:$REMOTE_PLUGINS$name"

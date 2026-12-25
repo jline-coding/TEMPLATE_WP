@@ -8,8 +8,12 @@
  *   npm run plugins:pull          → Interactive mode (asks which plugins)
  *   npm run plugins:pull -- --all → Pull all new/changed plugins
  *   npm run plugins:pull -- --dry → Scan only, no copy
+ *
+ * With "sites" in deploy-config.json plugins are pulled into plugins/<site>/. Move a plugin
+ * directly into plugins/ to share it between all sites.
  */
 
+import './tools/each-site.js'; // first: with "sites", runs this command for every site
 import { resolve, dirname, relative, join } from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -18,7 +22,9 @@ import {
 } from 'fs';
 import { createHash } from 'crypto';
 import { createInterface } from 'readline';
+import { currentConfig } from './site-config.js';
 import { loadSiteLayout } from './site-layout.js';
+import { listPlugins, ownPluginFolder } from './site-plugins.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -27,19 +33,15 @@ const ROOT = resolve(__dirname, '..');
 // Config
 // ─────────────────────────────────────────────
 function resolveSourceFolder() {
-  try {
-    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-    if (config.source_folder && config.source_folder.trim() !== '') {
-      return config.source_folder.trim();
-    }
-  } catch { /* fallback */ }
-  return 'public';
+  const config = currentConfig();
+  return (config.source_folder && config.source_folder.trim()) || 'public';
 }
 
 const SOURCE_FOLDER = resolveSourceFolder();
 const FOLDER_WP = loadSiteLayout().folderWp;
-const PLUGINS_SRC = resolve(ROOT, 'plugins');
-const DEV_PLUGINS_SRC = resolve(ROOT, 'dev_plugins');
+const CONFIG = currentConfig();
+const PULL_TO = ownPluginFolder(CONFIG, 'plugins'); // plugins/<site> with "sites"
+const PLUGINS_SRC = resolve(ROOT, PULL_TO);
 const PLUGINS_WP = FOLDER_WP
   ? resolve(ROOT, SOURCE_FOLDER, FOLDER_WP, 'wp-content', 'plugins')
   : resolve(ROOT, SOURCE_FOLDER, 'wp-content', 'plugins');
@@ -199,16 +201,12 @@ async function main() {
 
   // ── Scan & Compare ──
   const wpEntries = getPluginEntries(PLUGINS_WP);
-  const srcEntries = getPluginEntries(PLUGINS_SRC);
-  const srcNames = new Set(srcEntries.map(e => e.name));
+  const srcEntries = listPlugins(CONFIG, 'plugins'); // with "sites" also the shared plugins
+  const srcPaths = new Map(srcEntries.map(e => [e.name, resolve(ROOT, e.source)]));
   const wpNames = new Set(wpEntries.map(e => e.name));
 
   // Dev plugins (excluded from pull)
-  const devPluginNames = new Set(
-    existsSync(DEV_PLUGINS_SRC)
-      ? getPluginEntries(DEV_PLUGINS_SRC).map(e => e.name)
-      : []
-  );
+  const devPluginNames = new Set(listPlugins(CONFIG, 'dev_plugins').map(e => e.name));
 
   const newPlugins = [];
   const changedPlugins = [];
@@ -224,10 +222,9 @@ async function main() {
       continue;
     }
 
-    if (srcNames.has(wpEntry.name)) {
+    if (srcPaths.has(wpEntry.name)) {
       // Plugin exists in both places → compare in detail
-      const srcPath = join(PLUGINS_SRC, wpEntry.name);
-      const diff = comparePlugin(wpEntry.path, srcPath);
+      const diff = comparePlugin(wpEntry.path, srcPaths.get(wpEntry.name));
 
       if (diff.added.length > 0 || diff.modified.length > 0 || diff.deleted.length > 0) {
         changedPlugins.push({ name: wpEntry.name, isDir: wpEntry.isDir, diff });
@@ -306,7 +303,7 @@ async function main() {
     console.log(`⚡ Auto pull ${selected.length} plugin...\n`);
   } else {
     console.log('─────────────────────────────────────────────');
-    console.log(`📋 ${pullable.length} plugins can be pulled into plugins/:\n`);
+    console.log(`📋 ${pullable.length} plugins can be pulled into ${PULL_TO}/:\n`);
     pullable.forEach((p, i) => {
       const isNew = i < newPlugins.length;
       const label = isNew ? '✚ New' : '↻ Modified';
@@ -362,10 +359,10 @@ async function main() {
     const count = copyRecursive(wpPath, srcPath);
     totalFiles += count;
 
-    console.log(`  ${isNew ? '✚' : '↻'} ${plugin.name} → plugins/${plugin.name}  (${count} file${count > 1 ? 's' : ''})`);
+    console.log(`  ${isNew ? '✚' : '↻'} ${plugin.name} → ${PULL_TO}/${plugin.name}  (${count} file${count > 1 ? 's' : ''})`);
   }
 
-  console.log(`\n✅ Pulled ${selected.length} plugins (${totalFiles} files) into plugins/`);
+  console.log(`\n✅ Pulled ${selected.length} plugins (${totalFiles} files) into ${PULL_TO}/`);
   console.log('   → Review and commit to git.\n');
 }
 

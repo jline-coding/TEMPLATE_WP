@@ -12,6 +12,9 @@
  * The theme folder is always <folder_wp>_theme. When it does not exist the build stops, so
  * that a wrong name never points the site at an empty WordPress.
  *
+ * With "sites" (site-config.js) the same rules apply inside the source folder of each site,
+ * and the folders of the other sites are left out.
+ *
  * The build, the SSH and FTP deploys and the release all use the lists made here, so a file
  * is either handled everywhere or nowhere. Deploys add and update the files outside
  * WordPress and never delete them on the server.
@@ -28,6 +31,7 @@ import {
 } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { currentConfig, selectSite } from './site-config.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = 'src';
@@ -58,6 +62,7 @@ const topFolders = (dir) => (existsSync(dir)
 /**
  * @returns {{ site: boolean, themeSource: string, folderWp: string }}
  *   site: true for "html_wp". themeSource: 'src' or 'src/<folder_wp>_theme'.
+ *   With "sites" also source (the site's folder, instead of src) and exclude (other sites in it).
  *   Throws when the settings and the folders in src/ do not match.
  */
 export function resolveSiteLayout(config, { root = ROOT, env = process.env.DEPLOY_ENV } = {}) {
@@ -67,40 +72,37 @@ export function resolveSiteLayout(config, { root = ROOT, env = process.env.DEPLO
   }
   const folderWp = configuredFolderWp(config, env);
   const folder = `${folderWp}_theme`;
-  const folders = topFolders(join(root, SRC));
+  const src = config.site ? config.site.source : SRC;
+  const siteOnly = config.site ? { source: src, exclude: config.site.exclude } : {};
+  if (config.site && !existsSync(join(root, src))) {
+    throw new Error(`The site "${config.site.name}" needs its source in ${src}/, which does not exist.`);
+  }
+  const folders = topFolders(join(root, src));
 
   if (mode === 'wp') {
     if (folderWp && folders.includes(folder)) {
-      throw new Error(`src/${folder}/ exists, but "site_mode" is "wp" (src/ is the theme). Set "site_mode": "html_wp" in deploy-config.json, or remove that folder.`);
+      throw new Error(`${src}/${folder}/ exists, but "site_mode" is "wp" (${src}/ is the theme). Set "site_mode": "html_wp" in deploy-config.json, or remove that folder.`);
     }
-    return { site: false, themeSource: SRC, folderWp };
+    return { site: false, themeSource: src, folderWp, ...siteOnly };
   }
   if (!folderWp) {
     throw new Error('"site_mode": "html_wp" needs "folder_wp" in deploy-config.json, for example "wp" (letters, numbers, "-" and "_").');
   }
   if (!folders.includes(folder)) { // exact name, also on Windows
     const found = folders.filter((name) => THEME_FOLDER.test(name));
-    throw new Error(`"folder_wp": "${folderWp}" needs the theme in src/${folder}/, which does not exist${found.length ? ` (found: ${found.join(', ')})` : ''}. `
+    throw new Error(`"folder_wp": "${folderWp}" needs the theme in ${src}/${folder}/, which does not exist${found.length ? ` (found: ${found.join(', ')})` : ''}. `
       + 'Rename the folder or "folder_wp". On a live site, keep the name of the existing WordPress folder.');
   }
-  return { site: true, themeSource: `${SRC}/${folder}`, folderWp };
+  return { site: true, themeSource: `${src}/${folder}`, folderWp, ...siteOnly };
 }
 
 /** "use_scss" from deploy-config.json: on unless it is false. */
 export const usesScss = (config) => String(config.use_scss ?? '').trim().toLowerCase() !== 'false';
 
-function readConfig() {
-  try {
-    return JSON.parse(readFileSync(resolve(ROOT, 'deploy-config.json'), 'utf8'));
-  } catch {
-    return {}; // defaults
-  }
-}
-
 /** Same, for command line scripts: reads deploy-config.json and stops with a clear message. */
 export function loadSiteLayout() {
   try {
-    return resolveSiteLayout(readConfig());
+    return resolveSiteLayout(currentConfig());
   } catch (err) {
     console.error(`❌ ${err.message}`);
     process.exit(1);
@@ -123,6 +125,14 @@ function isPublished(rel, folderWp) {
   return !parts.some((part) => PRIVATE_FILE.test(part));
 }
 
+/** A theme among the static files would publish its PHP source: it needs its own entry in "sites". */
+function refuseTheme(dir, name) {
+  const style = join(dir, 'style.css');
+  if (existsSync(style) && /^[ \t/*#@]*Theme Name\s*:/im.test(readFileSync(style, 'utf8').slice(0, 8192))) {
+    throw new Error(`${name}/ is a WordPress theme, but no site in deploy-config.json uses it. Add its site to "sites", or move the folder out of src/.`);
+  }
+}
+
 /**
  * The part of the site outside WordPress. All paths are relative ("css/top.css").
  *   files     copied as they are from src/
@@ -135,14 +145,18 @@ function isPublished(rel, folderWp) {
 export function listSiteFiles(layout, { root = ROOT, useScss = true } = {}) {
   const lists = { files: [], compiled: [], outputs: [], replaced: [], skipped: [] };
   if (!layout.site) return lists;
+  const source = layout.source || SRC;
+  const otherSites = new Set(layout.exclude);
   (function walk(dir, prefix) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const rel = prefix + entry.name;
       if (entry.isDirectory()) {
-        if (`${SRC}/${rel}` === layout.themeSource) continue;
+        if (`${source}/${rel}` === layout.themeSource || otherSites.has(rel)) continue;
         const isThemeCopy = !prefix && THEME_FOLDER.test(entry.name);
-        if (!isThemeCopy && isPublished(rel, layout.folderWp)) walk(join(dir, entry.name), `${rel}/`);
-        else lists.skipped.push(`${rel}/`);
+        if (!isThemeCopy && isPublished(rel, layout.folderWp)) {
+          refuseTheme(join(dir, entry.name), `${source}/${rel}`);
+          walk(join(dir, entry.name), `${rel}/`);
+        } else lists.skipped.push(`${rel}/`);
         continue;
       }
       const target = useScss && entry.isFile() ? siteScssTarget(rel) : null;
@@ -154,7 +168,7 @@ export function listSiteFiles(layout, { root = ROOT, useScss = true } = {}) {
         lists.skipped.push(rel);
       }
     }
-  })(join(root, SRC), '');
+  })(join(root, source), '');
   const css = new Set(lists.compiled.map((entry) => entry.css));
   lists.replaced = lists.files.filter((rel) => css.has(rel)).sort();
   lists.files = lists.files.filter((rel) => !css.has(rel)).sort();
@@ -201,7 +215,7 @@ export function syncSiteFiles(layout, { root = ROOT, outDir, useScss = true, log
   }
 
   for (const rel of lists.files) {
-    const src = join(root, SRC, rel);
+    const src = join(root, layout.source || SRC, rel);
     const dest = join(outDir, rel);
     const from = statSync(src);
     const to = existsSync(dest) ? statSync(dest) : null;
@@ -265,15 +279,18 @@ export function checkBuiltSite(layout, { root = ROOT, outDir, useScss = true } =
 export function changedSiteFiles(config, lastSha, { root = ROOT, env = process.env.DEPLOY_ENV, useScss = true } = {}) {
   const layout = resolveSiteLayout(config, { root, env });
   if (!layout.site) return [];
+  const source = layout.source || SRC;
   if (!/^[0-9a-f]{7,40}$/.test(lastSha || '')) return null;
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
   try {
-    const before = JSON.parse(git('show', `${lastSha}:deploy-config.json`));
-    const hadTheme = git('ls-tree', '-d', '--name-only', '-z', lastSha, `${SRC}/`).split('\0').includes(layout.themeSource);
+    const before = selectSite(JSON.parse(git('show', `${lastSha}:deploy-config.json`)), config.site?.name);
+    const hadTheme = git('ls-tree', '-d', '--name-only', '-z', lastSha, `${source}/`).split('\0').includes(layout.themeSource);
+    const place = ({ site }) => JSON.stringify(site && [site.path, site.source, site.exclude]);
+    if (place(before) !== place(config)) return null; // moved, or a site inside this one was added or removed
     if (!hadTheme || before.site_mode !== config.site_mode || usesScss(before) !== usesScss(config)) return null;
-    const changed = new Set(git('diff', '--name-only', '-z', '--no-renames', lastSha, 'HEAD', '--', `${SRC}/`).split('\0'));
+    const changed = new Set(git('diff', '--name-only', '-z', '--no-renames', lastSha, 'HEAD', '--', `${source}/`).split('\0'));
     const { files, compiled } = listSiteFiles(layout, { root, useScss });
-    return [...files.filter((rel) => changed.has(`${SRC}/${rel}`)), ...compiled.map((entry) => entry.css)].sort();
+    return [...files.filter((rel) => changed.has(`${source}/${rel}`)), ...compiled.map((entry) => entry.css)].sort();
   } catch {
     return null;
   }
@@ -282,7 +299,7 @@ export function changedSiteFiles(config, lastSha, { root = ROOT, env = process.e
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const command = process.argv[2];
   const layout = loadSiteLayout();
-  const outputs = () => listSiteFiles(layout, { useScss: usesScss(readConfig()) }).outputs;
+  const outputs = () => listSiteFiles(layout, { useScss: usesScss(currentConfig()) }).outputs;
   if (command === 'mode') process.stdout.write(layout.site ? 'html_wp' : 'wp');
   else if (command === 'folder_wp') process.stdout.write(layout.folderWp);
   else if (command === 'theme_source') process.stdout.write(layout.themeSource);
